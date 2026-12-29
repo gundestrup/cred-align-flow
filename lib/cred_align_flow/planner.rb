@@ -53,37 +53,45 @@ module CredAlignFlow
       @config.source_ids.each do |source_id|
         next unless Selector.matches_filter?(@source_filter, source_id)
 
-        each_repository(source_id) do |repo_name, repo|
-          @config.secrets.each do |secret|
-            next unless secret_selected?(secret)
-            next unless @config.secret_applies_to_source?(secret, source_id)
-
-            visibility = repo["visibility"].to_s.downcase
-            unless %w[public private internal].include?(visibility)
-              raise ProviderError, "cannot determine visibility for repository #{repo_name}"
-            end
-
-            assignment, = @config.secret_assignment(secret, source_id, repo)
-            next unless %w[assigned_default assigned_manual].include?(assignment)
-
-            value_available = !@config.value_for(secret, @env_values).nil?
-            @config.contexts_for(secret, source_id).each do |context|
-              next if owner_scoped?(source_id, context)
-              next unless Selector.matches_filter?(@context_filter, context)
-
-              expected_names[[source_id, repo_name, context]] << secret.fetch("name")
-              @items << item_for(source_id, repo_name, repo, context, secret, value_available)
-            end
-          end
-        end
-
-        plan_owner_scope(source_id)
-        plan_deletes(source_id, expected_names)
-        add_unexpected_items(source_id, expected_names) if @secret_filter.nil? && @context_filter.nil?
+        plan_source(source_id, expected_names)
       end
 
       @items.sort_by! { |item| [item.source.to_s, item.repository.to_s, item.context.to_s, item.secret.to_s] }
       @items
+    end
+
+    def plan_source(source_id, expected_names)
+      each_repository(source_id) do |repo_name, repo|
+        @config.secrets.each do |secret|
+          plan_secret_items(source_id, repo_name, repo, secret, expected_names)
+        end
+      end
+
+      plan_owner_scope(source_id)
+      plan_deletes(source_id, expected_names)
+      add_unexpected_items(source_id, expected_names) if @secret_filter.nil? && @context_filter.nil?
+    end
+
+    def plan_secret_items(source_id, repo_name, repo, secret, expected_names)
+      return unless secret_selected?(secret)
+      return unless @config.secret_applies_to_source?(secret, source_id)
+
+      visibility = repo["visibility"].to_s.downcase
+      unless %w[public private internal].include?(visibility)
+        raise ProviderError, "cannot determine visibility for repository #{repo_name}"
+      end
+
+      assignment, = @config.secret_assignment(secret, source_id, repo)
+      return unless %w[assigned_default assigned_manual].include?(assignment)
+
+      value_available = !@config.value_for(secret, @env_values).nil?
+      @config.contexts_for(secret, source_id).each do |context|
+        next if owner_scoped?(source_id, context)
+        next unless Selector.matches_filter?(@context_filter, context)
+
+        expected_names[[source_id, repo_name, context]] << secret.fetch("name")
+        @items << item_for(source_id, repo_name, repo, context, secret, value_available)
+      end
     end
 
     def actionable_items(force: false)
@@ -127,15 +135,24 @@ module CredAlignFlow
       managed = @state.applied_record(source_id, repo, context, name)
       return item(source_id, repo_name, context, name, "create", "remote secret is missing") if remote.nil?
 
+      adoption = adoption_item(source_id, repo_name, repo, context, name, managed)
+      return adoption if adoption
+
+      recency_item(source_id, repo_name, context, name, remote, managed, secret)
+    end
+
+    def adoption_item(source_id, repo_name, repo, context, name, managed)
       if managed.nil?
         return item(source_id, repo_name, context, name, "unverified_present",
                     "remote secret exists but was not applied by this state file")
       end
-      unless applied_identity_current?(managed, repo, source_id)
-        return item(source_id, repo_name, context, name, "unverified_present",
-                    "applied record belongs to a different repository or source identity; adopt with --force")
-      end
+      return if applied_identity_current?(managed, repo, source_id)
 
+      item(source_id, repo_name, context, name, "unverified_present",
+           "applied record belongs to a different repository or source identity; adopt with --force")
+    end
+
+    def recency_item(source_id, repo_name, context, name, remote, managed, secret)
       remote_time = Timestamp.parse(remote["updated_at"])
       if remote_time.nil?
         detail = remote["updated_at"].to_s.empty? ? "remote updated_at is missing" : "remote updated_at is invalid"

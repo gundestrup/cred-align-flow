@@ -11,6 +11,14 @@ module CredAlignFlow
   class ConfigView
     include ConfigViewRepositories
 
+    ASSIGNMENT_ROW_MAPS = {
+      "rule_modes" => "rule_mode",
+      "rule_sources" => "rule_source",
+      "legacy_exclusions" => "legacy_exclusion",
+      "locked_sources" => "source_locked",
+      "crosses_scope" => "crosses_scope"
+    }.freeze
+
     # presets is a {"tokens" => PresetLibrary, "repos" => PresetLibrary}
     # pair — the candidate libraries during preview, the saved ones
     # otherwise.
@@ -152,15 +160,16 @@ module CredAlignFlow
         "selected" => repository["selected"] == true,
         "admin" => repository["admin"] == true,
         "anchor" => "repo-#{source_index}-#{repo_index}",
-        "rule_modes" => assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch("rule_mode")] },
-        "rule_sources" => assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch("rule_source")] },
-        "legacy_exclusions" => assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch("legacy_exclusion")] },
-        "locked_sources" => assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch("source_locked")] },
-        "crosses_scope" => assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch("crosses_scope")] },
         "assigned" => assignment_rows.filter_map { |row| row["assigned"] },
         "not_assigned" => assignment_rows.filter_map { |row| row["not_assigned"] },
         "unexpected" => unexpected_items(source_id, name)
-      }
+      }.merge(assignment_row_maps(assignment_rows))
+    end
+
+    def assignment_row_maps(assignment_rows)
+      ASSIGNMENT_ROW_MAPS.to_h do |key, field|
+        [key, assignment_rows.to_h { |row| [row.fetch("secret_name"), row.fetch(field)] }]
+      end
     end
 
     # Two orphan kinds: rules whose repository left the inventory (may

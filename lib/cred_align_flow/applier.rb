@@ -36,11 +36,18 @@ module CredAlignFlow
     end
 
     def write_item(entry, outcomes, repository_metadata, force)
-      remote_written = false
       item = entry[:item]
       return write_owner_item(entry, outcomes) if entry[:provider].owner_scoped_context?(item.context)
       return unless repository_identity_current?(entry, outcomes, repository_metadata)
 
+      write_repository_item(entry, outcomes, force)
+    rescue ProviderError, StateError => e
+      outcomes << outcome(item, "failed", e.message)
+    end
+
+    def write_repository_item(entry, outcomes, force)
+      remote_written = false
+      item = entry[:item]
       remotes = remote_secret_entries(entry)
       remote = remotes.find { |secret| secret["name"] == item.secret }
       blocker = remote_write_blocker(entry, remotes, remote, force)
@@ -53,8 +60,6 @@ module CredAlignFlow
       detail = "secret written"
       detail += "; provider timestamp unavailable — drift baseline uses the local clock" unless applied_remote_at
       outcomes << outcome(item, "applied", detail)
-    rescue ProviderError => e
-      outcomes << outcome(item, "failed", e.message)
     rescue StateError => e
       detail = if remote_written
                  "remote write succeeded, but local application metadata could not be saved; refresh inventory before retrying"
@@ -84,21 +89,29 @@ module CredAlignFlow
     end
 
     def remote_write_blocker(entry, remotes, remote, force)
-      item = entry[:item]
-      if item.action == "create"
-        return outcome(item, "skipped", "remote secret appeared after the plan was made") if remote
-
-        limit = secret_count_limit(entry[:provider])
-        if limit && remotes.length >= limit
-          message = "repository already has the #{limit}-secret provider limit"
-          return outcome(item, "skipped", message)
-        end
-      elsif !remote
-        return outcome(item, "skipped", "remote secret disappeared after the plan was made; refresh the plan")
-      elsif !force && remote_changed_since_apply?(remote, entry[:applied_record])
-        return outcome(item, "skipped", "remote secret changed after the plan; refresh and review before applying")
+      if entry[:item].action == "create"
+        create_write_blocker(entry, remotes, remote)
+      else
+        update_write_blocker(entry, remote, force)
       end
-      nil
+    end
+
+    def create_write_blocker(entry, remotes, remote)
+      item = entry[:item]
+      return outcome(item, "skipped", "remote secret appeared after the plan was made") if remote
+
+      limit = secret_count_limit(entry[:provider])
+      return nil unless limit && remotes.length >= limit
+
+      outcome(item, "skipped", "repository already has the #{limit}-secret provider limit")
+    end
+
+    def update_write_blocker(entry, remote, force)
+      item = entry[:item]
+      return outcome(item, "skipped", "remote secret disappeared after the plan was made; refresh the plan") unless remote
+      return nil if force || !remote_changed_since_apply?(remote, entry[:applied_record])
+
+      outcome(item, "skipped", "remote secret changed after the plan; refresh and review before applying")
     end
 
     # Owner-scope stores cannot be re-read after a write, so there is no
@@ -190,26 +203,32 @@ module CredAlignFlow
     end
 
     def apply_secret_count_limits!(ready, blocked)
-      creations = ready.select { |entry| entry[:item].action == "create" }
-                       .group_by do |entry|
-        item = entry[:item]
-        [item.source, item.repository, item.context]
-      end
-      creations.each_value do |entries|
+      creation_groups(ready).each_value do |entries|
         limit = secret_count_limit(entries.first[:provider])
         next unless limit
-
-        item = entries.first[:item]
-        existing = @state.data.dig("sources", item.source, "repositories", item.repository,
-                                   "remote_secrets", item.context)
-        existing = {} unless existing.is_a?(Hash)
-        next unless existing.length + entries.map { |entry| entry[:item].secret }.uniq.length > limit
+        next unless exceeds_secret_limit?(entries, limit)
 
         entries.each do |entry|
           ready.delete(entry)
           blocked << outcome(entry[:item], "skipped", "repository secret count would exceed the #{limit}-secret provider limit")
         end
       end
+    end
+
+    def creation_groups(ready)
+      ready.select { |entry| entry[:item].action == "create" }
+           .group_by do |entry|
+        item = entry[:item]
+        [item.source, item.repository, item.context]
+      end
+    end
+
+    def exceeds_secret_limit?(entries, limit)
+      item = entries.first[:item]
+      existing = @state.data.dig("sources", item.source, "repositories", item.repository,
+                                 "remote_secrets", item.context)
+      existing = {} unless existing.is_a?(Hash)
+      existing.length + entries.map { |entry| entry[:item].secret }.uniq.length > limit
     end
 
     # Returns a ready entry, or an Outcome describing why the item is

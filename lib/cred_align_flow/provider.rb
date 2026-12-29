@@ -46,19 +46,27 @@ module CredAlignFlow
         raise ProviderError, "Provider adapter must subclass CredAlignFlow::Provider"
       end
 
+      assert_methods_implemented!(adapter_class)
+      assert_contexts_defined!(adapter_class)
+      assert_presets_contract!(adapter_class)
+      assert_owner_contexts_contract!(adapter_class)
+    end
+
+    def self.assert_methods_implemented!(adapter_class)
       missing = REQUIRED_METHODS.reject do |method_name|
         adapter_class.method_defined?(method_name) &&
           adapter_class.instance_method(method_name).owner != self
       end
-      raise ProviderError, "#{adapter_class} is missing provider methods: #{missing.join(', ')}" unless missing.empty?
+      return if missing.empty?
 
+      raise ProviderError, "#{adapter_class} is missing provider methods: #{missing.join(', ')}"
+    end
+
+    def self.assert_contexts_defined!(adapter_class)
       contexts = adapter_class.const_defined?(:CONTEXTS, false) ? adapter_class::CONTEXTS : nil
-      unless contexts.is_a?(Array) && contexts.all?(String) && !contexts.empty?
-        raise ProviderError, "#{adapter_class} must define a nonempty CONTEXTS array"
-      end
+      return if contexts.is_a?(Array) && contexts.all?(String) && !contexts.empty?
 
-      assert_presets_contract!(adapter_class)
-      assert_owner_contexts_contract!(adapter_class)
+      raise ProviderError, "#{adapter_class} must define a nonempty CONTEXTS array"
     end
 
     def self.assert_presets_contract!(adapter_class)

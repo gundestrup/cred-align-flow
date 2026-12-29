@@ -37,16 +37,7 @@ module CredAlignFlow
 
       repositories_config = @config.repositories_config(source_id)
       include_names = expand_include_names(repositories_config["include"], source_id)
-      # Owner-scope stores are not enumerable, so they are never pulled;
-      # they are planned blindly instead of contributing remote metadata.
-      contexts = @config.contexts_for_source(source_id).reject do |context|
-        provider.owner_scoped_context?(context)
-      end
-      refreshed = context_filter ? contexts.select { |context| Selector.matches_filter?(context_filter, context) } : contexts
-      if context_filter && refreshed.empty? && !contexts.empty?
-        raise ProviderError,
-              "#{source_id}: context filter matched only non-enumerable owner-scope stores; nothing to pull"
-      end
+      refreshed = enumerable_pull_contexts(provider, source_id, context_filter)
 
       # Build the replacement repository map entirely from provider data
       # before touching the state lock.
@@ -63,6 +54,21 @@ module CredAlignFlow
       @state.transaction! do
         merge_and_commit(source_id, entries, secrets_by_repo, refreshed_contexts, selection, truncated)
       end
+    end
+
+    # Owner-scope stores are not enumerable, so they are never pulled;
+    # they are planned blindly instead of contributing remote metadata.
+    def enumerable_pull_contexts(provider, source_id, context_filter)
+      contexts = @config.contexts_for_source(source_id).reject do |context|
+        provider.owner_scoped_context?(context)
+      end
+      refreshed = context_filter ? contexts.select { |context| Selector.matches_filter?(context_filter, context) } : contexts
+      if context_filter && refreshed.empty? && !contexts.empty?
+        raise ProviderError,
+              "#{source_id}: context filter matched only non-enumerable owner-scope stores; nothing to pull"
+      end
+
+      refreshed
     end
 
     def build_entries(provider, source_id, repositories_config, include_names)
@@ -102,31 +108,8 @@ module CredAlignFlow
     # replace the source snapshot atomically.
     def merge_and_commit(source_id, entries, secrets_by_repo, refreshed_contexts, selection, truncated)
       existing = @state.repositories(source_id)
-
-      entries.each do |name, entry|
-        prior = existing[name] || {}
-        remote_secrets = prior["remote_secrets"] || {}
-        secrets_by_repo.fetch(name, {}).each do |context, secrets|
-          remote_secrets = remote_secrets.merge(context => secrets)
-        end
-        # Remote metadata for contexts this refresh did not touch stays as
-        # it was; it is reported as not_refreshed downstream.
-        entry["remote_secrets"] = remote_secrets
-        entry["name_with_owner"] = name
-        entry["admin"] = entry["viewerCanAdminister"] == true
-      end
-
-      existing.each do |name, prior|
-        next if entries.key?(name)
-        next unless prior["explicit"] == true || prior["selected"] == true
-
-        # A previously selected repository the provider no longer reports
-        # is preserved and marked stale rather than silently dropped:
-        # applied records stay attributable and the planner/UI can show
-        # that the inventory is incomplete instead of losing history.
-        preserved = prior.merge("selected" => false, "stale" => true)
-        entries[name] = preserved
-      end
+      merge_remote_secrets(existing, entries, secrets_by_repo)
+      preserve_stale_repositories(existing, entries)
 
       @state.apply_refresh(
         source_id,
@@ -136,6 +119,34 @@ module CredAlignFlow
         discovered_at: Time.now.utc.iso8601,
         truncated: truncated
       )
+    end
+
+    # Remote metadata for contexts this refresh did not touch stays as
+    # it was; it is reported as not_refreshed downstream.
+    def merge_remote_secrets(existing, entries, secrets_by_repo)
+      entries.each do |name, entry|
+        prior = existing[name] || {}
+        remote_secrets = prior["remote_secrets"] || {}
+        secrets_by_repo.fetch(name, {}).each do |context, secrets|
+          remote_secrets = remote_secrets.merge(context => secrets)
+        end
+        entry["remote_secrets"] = remote_secrets
+        entry["name_with_owner"] = name
+        entry["admin"] = entry["viewerCanAdminister"] == true
+      end
+    end
+
+    # A previously selected repository the provider no longer reports
+    # is preserved and marked stale rather than silently dropped:
+    # applied records stay attributable and the planner/UI can show
+    # that the inventory is incomplete instead of losing history.
+    def preserve_stale_repositories(existing, entries)
+      existing.each do |name, prior|
+        next if entries.key?(name)
+        next unless prior["explicit"] == true || prior["selected"] == true
+
+        entries[name] = prior.merge("selected" => false, "stale" => true)
+      end
     end
 
     # Unknown repository visibility fails closed before a single secret

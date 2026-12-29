@@ -22,20 +22,26 @@ module CredAlignFlow
 
     def validate!
       validate_keys!(@data, TOP_LEVEL_KEYS, "config")
-      version = @data.fetch("version", 1)
-      raise ConfigError, "version must be the integer 1" unless version.is_a?(Integer) && version == 1
-
+      validate_version!
       validate_update_check_settings!
       validate_path_settings!
-      raise ConfigError, "sources must be a nonempty mapping" unless @sources.is_a?(Hash) && !@sources.empty?
-      raise ConfigError, "secrets must be an array" unless @secrets.is_a?(Array)
-
+      validate_collections!
       validate_ignored_env_names!
       validate_scaffold_action!
       @sources.each { |id, source| validate_source!(id, source) }
       validate_github_account_auth!
       validate_secrets!
       validate_file_roles!
+    end
+
+    def validate_version!
+      version = @data.fetch("version", 1)
+      raise ConfigError, "version must be the integer 1" unless version.is_a?(Integer) && version == 1
+    end
+
+    def validate_collections!
+      raise ConfigError, "sources must be a nonempty mapping" unless @sources.is_a?(Hash) && !@sources.empty?
+      raise ConfigError, "secrets must be an array" unless @secrets.is_a?(Array)
     end
 
     def validate_update_check_settings!
@@ -137,19 +143,25 @@ module CredAlignFlow
     end
 
     def validate_source_shape!(id, source)
-      unless id.is_a?(String) && !id.empty? && !id.match?(/[|\s]/)
-        raise ConfigError, "source name #{id.inspect} must be a nonempty string without whitespace or |"
-      end
+      validate_source_id!(id)
       raise ConfigError, "source #{id} must be a mapping" unless source.is_a?(Hash)
 
       validate_keys!(source, SOURCE_KEYS, "source #{id}")
-      type = source["type"]
-      raise ConfigError, "source #{id} is missing a string type" unless type.is_a?(String) && !type.empty?
-      unless Providers.adapter_for(type)
-        raise ConfigError, "unsupported source type #{type.inspect}; supported types: #{Providers.supported_types.join(', ')}"
-      end
-
+      validate_source_type!(id, source["type"])
       validate_source_fields!(id, source)
+    end
+
+    def validate_source_id!(id)
+      return if id.is_a?(String) && !id.empty? && !id.match?(/[|\s]/)
+
+      raise ConfigError, "source name #{id.inspect} must be a nonempty string without whitespace or |"
+    end
+
+    def validate_source_type!(id, type)
+      raise ConfigError, "source #{id} is missing a string type" unless type.is_a?(String) && !type.empty?
+      return if Providers.adapter_for(type)
+
+      raise ConfigError, "unsupported source type #{type.inspect}; supported types: #{Providers.supported_types.join(', ')}"
     end
 
     def validate_source_fields!(id, source)
@@ -187,23 +199,24 @@ module CredAlignFlow
       raise ConfigError, "host is only valid for GitHub sources" if source.key?("host")
       raise ConfigError, "source #{id} owner must be a string" if source.key?("owner") && !source["owner"].is_a?(String)
 
-      owner_type = source.fetch("owner_type", "user")
-      unless FORGEJO_OWNER_TYPES.include?(owner_type)
-        raise ConfigError, "Forgejo source #{id} owner_type must be user or organization"
-      end
-      if %w[org organization].include?(owner_type) && source["owner"].to_s.empty?
-        raise ConfigError, "Forgejo organization source #{id} requires an owner"
-      end
-
+      validate_forgejo_owner!(id, source)
       boolean!(source.fetch("user_secrets", false), "source #{id} user_secrets")
 
       Providers::Forgejo.new(source, {})
     end
 
+    def validate_forgejo_owner!(id, source)
+      owner_type = source.fetch("owner_type", "user")
+      unless FORGEJO_OWNER_TYPES.include?(owner_type)
+        raise ConfigError, "Forgejo source #{id} owner_type must be user or organization"
+      end
+      return unless %w[org organization].include?(owner_type) && source["owner"].to_s.empty?
+
+      raise ConfigError, "Forgejo organization source #{id} requires an owner"
+    end
+
     def validate_github_account_auth!
-      sources_by_host = @sources.select { |_id, source| source["type"] == "github" }
-                                .group_by { |_id, source| Providers::GitHub.host_for(source) }
-      sources_by_host.each do |host, entries|
+      github_sources_by_host.each do |host, entries|
         next if entries.length < 2
 
         missing_auth = entries.select { |_id, source| source["auth_env"].to_s.empty? }.map(&:first)
@@ -213,6 +226,11 @@ module CredAlignFlow
               "GitHub sources sharing host #{host} must each set auth_env to select accounts explicitly: " \
               "#{missing_auth.join(', ')}"
       end
+    end
+
+    def github_sources_by_host
+      @sources.select { |_id, source| source["type"] == "github" }
+              .group_by { |_id, source| Providers::GitHub.host_for(source) }
     end
 
     def validate_secrets!
@@ -302,17 +320,17 @@ module CredAlignFlow
       return unless secret.key?(key)
 
       exclusions = secret[key]
-      if exclusions.is_a?(Hash)
-        exclusions.each do |source_id, patterns|
-          unless source_id == "all" || @sources.key?(source_id)
-            raise ConfigError, "#{context} excludes repositories for unknown source #{source_id.inspect}"
-          end
+      return string_list!(exclusions, "#{context} #{key}") unless exclusions.is_a?(Hash)
 
-          string_list!(patterns, "#{context} #{key}[#{source_id}]")
-        end
-      else
-        string_list!(exclusions, "#{context} #{key}")
+      exclusions.each { |source_id, patterns| validate_source_exclusions!(source_id, patterns, context, key) }
+    end
+
+    def validate_source_exclusions!(source_id, patterns, context, key)
+      unless source_id == "all" || @sources.key?(source_id)
+        raise ConfigError, "#{context} excludes repositories for unknown source #{source_id.inspect}"
       end
+
+      string_list!(patterns, "#{context} #{key}[#{source_id}]")
     end
 
     def validate_secret_repository_rules!(secret, context)
@@ -322,18 +340,22 @@ module CredAlignFlow
       raise ConfigError, "#{context} repository_rules must be a mapping" unless rules.is_a?(Hash)
 
       rules.each do |source_id, repositories|
-        unless @sources.key?(source_id)
-          raise ConfigError, "#{context} repository_rules references unknown source #{source_id.inspect}"
-        end
-        raise ConfigError, "#{context} repository_rules for #{source_id} must be a mapping" unless repositories.is_a?(Hash)
-        unless repositories.keys.all? { |name| valid_repository_name?(name) }
-          raise ConfigError, "#{context} repository names must be exact owner/name pairs"
-        end
+        validate_repository_rule_set!(source_id, repositories, context)
+      end
+    end
 
-        repositories.each do |name, rule|
-          unless Rules::ACTIONS.include?(rule)
-            raise ConfigError, "#{context} repository rule for #{name.inspect} must be default, include, exclude, or delete"
-          end
+    def validate_repository_rule_set!(source_id, repositories, context)
+      unless @sources.key?(source_id)
+        raise ConfigError, "#{context} repository_rules references unknown source #{source_id.inspect}"
+      end
+      raise ConfigError, "#{context} repository_rules for #{source_id} must be a mapping" unless repositories.is_a?(Hash)
+      unless repositories.keys.all? { |name| valid_repository_name?(name) }
+        raise ConfigError, "#{context} repository names must be exact owner/name pairs"
+      end
+
+      repositories.each do |name, rule|
+        unless Rules::ACTIONS.include?(rule)
+          raise ConfigError, "#{context} repository rule for #{name.inspect} must be default, include, exclude, or delete"
         end
       end
     end
@@ -349,16 +371,20 @@ module CredAlignFlow
       raise ConfigError, "#{context} targets must be a mapping" unless targets.is_a?(Hash)
 
       targets.each do |provider_type, configured_contexts|
-        adapter = Providers.adapter_for(provider_type)
-        raise ConfigError, "#{context} targets unsupported provider #{provider_type.inspect}" unless adapter
-
-        contexts = target_context_names(configured_contexts, context, provider_type)
-        unknown = contexts.map(&:to_s).uniq - adapter::CONTEXTS
-        raise ConfigError, "#{context} has unsupported #{provider_type} contexts: #{unknown.join(', ')}" unless unknown.empty?
-
-        validate_owner_scope_targets!(secret, context, provider_type, adapter,
-                                      enabled_target_names(configured_contexts).map(&:to_s))
+        validate_provider_targets!(secret, context, provider_type, configured_contexts)
       end
+    end
+
+    def validate_provider_targets!(secret, context, provider_type, configured_contexts)
+      adapter = Providers.adapter_for(provider_type)
+      raise ConfigError, "#{context} targets unsupported provider #{provider_type.inspect}" unless adapter
+
+      contexts = target_context_names(configured_contexts, context, provider_type)
+      unknown = contexts.map(&:to_s).uniq - adapter::CONTEXTS
+      raise ConfigError, "#{context} has unsupported #{provider_type} contexts: #{unknown.join(', ')}" unless unknown.empty?
+
+      validate_owner_scope_targets!(secret, context, provider_type, adapter,
+                                    enabled_target_names(configured_contexts).map(&:to_s))
     end
 
     def target_context_names(configured, context, provider_type)

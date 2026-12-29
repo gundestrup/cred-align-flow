@@ -39,14 +39,7 @@ module CredAlignFlow
         raise ConfigError, "Forgejo source is missing api_url/url" if raw_url.to_s.empty?
 
         uri = URI.parse(raw_url)
-        unless %w[http https].include?(uri.scheme) && uri.host
-          raise ConfigError, "Forgejo source api_url/url must be an http(s) URL"
-        end
-        raise ConfigError, "Forgejo source api_url/url must not contain embedded credentials" unless uri.userinfo.to_s.empty?
-        if uri.scheme == "http" && !loopback_host?(uri.host)
-          raise ConfigError, "Forgejo source api_url/url must use https for non-local hosts"
-        end
-
+        validate_api_uri!(uri)
         path = uri.path.to_s.sub(%r{/+\z}, "")
         path = "#{path}/api/v1" unless path.end_with?("/api/v1")
         uri.path = path
@@ -55,6 +48,16 @@ module CredAlignFlow
         uri.to_s
       rescue URI::InvalidURIError => e
         raise ConfigError, "Invalid Forgejo source api_url/url: #{e.message}"
+      end
+
+      def self.validate_api_uri!(uri)
+        unless %w[http https].include?(uri.scheme) && uri.host
+          raise ConfigError, "Forgejo source api_url/url must be an http(s) URL"
+        end
+        raise ConfigError, "Forgejo source api_url/url must not contain embedded credentials" unless uri.userinfo.to_s.empty?
+        return unless uri.scheme == "http" && !loopback_host?(uri.host)
+
+        raise ConfigError, "Forgejo source api_url/url must use https for non-local hosts"
       end
 
       def self.loopback_host?(host)
@@ -185,24 +188,29 @@ module CredAlignFlow
           raise ProviderError, "Forgejo #{path} returned #{response.class}, expected an array" unless response.is_a?(Array)
 
           results.concat(response)
-          total_header = headers["x-total-count"] || headers["X-Total-Count"]
-          if total_header && !total_header.match?(/\A\d+\z/)
-            raise ProviderError, "Forgejo #{path} returned an invalid total-count header"
-          end
-
-          total = total_header.to_i
-          if total.positive?
-            break if results.length >= total
-
-            raise ProviderError, "Forgejo #{path} pagination ended before the reported total of #{total}" if response.empty?
-          elsif response.empty? || response.length < PAGE_SIZE
-            break
-          end
+          break unless another_page?(path, response, headers, results)
 
           page += 1
         end
 
         results
+      end
+
+      def another_page?(path, response, headers, results)
+        total_header = headers["x-total-count"] || headers["X-Total-Count"]
+        if total_header && !total_header.match?(/\A\d+\z/)
+          raise ProviderError, "Forgejo #{path} returned an invalid total-count header"
+        end
+
+        total = total_header.to_i
+        if total.positive?
+          return false if results.length >= total
+          raise ProviderError, "Forgejo #{path} pagination ended before the reported total of #{total}" if response.empty?
+
+          return true
+        end
+
+        !(response.empty? || response.length < PAGE_SIZE)
       end
 
       def request_json(path, query = {})
@@ -269,31 +277,36 @@ module CredAlignFlow
       def normalize_repository(repo)
         raise ProviderError, "Forgejo repository metadata must be an object" unless repo.is_a?(Hash)
 
-        name = repo["name"].to_s
-        full_name = repo["full_name"].to_s
-        full_name = "#{@owner}/#{name}" if full_name.empty? && !@owner.empty?
-        raise ProviderError, "Forgejo repository metadata is missing name/full_name" if name.empty? || full_name.empty?
-
+        name, full_name = repository_names(repo)
         private_repo = boolean_field!(repo, "private")
         internal = boolean_field!(repo, "internal")
-        archived = boolean_field!(repo, "archived")
-        fork = boolean_field!(repo, "fork")
-        permissions = repo["permissions"]
-        admin = permissions["admin"] if permissions.is_a?(Hash)
-        unless admin.nil? || admin == true || admin == false
-          raise ProviderError, "Forgejo repository metadata has invalid admin permission"
-        end
-
         {
           "id" => repo["id"].to_s,
           "name" => name,
           "nameWithOwner" => full_name,
           "isPrivate" => private_repo || internal,
-          "isArchived" => archived,
-          "isFork" => fork,
+          "isArchived" => boolean_field!(repo, "archived"),
+          "isFork" => boolean_field!(repo, "fork"),
           "visibility" => visibility(private_repo, internal),
-          "viewerCanAdminister" => admin
+          "viewerCanAdminister" => admin_permission(repo)
         }
+      end
+
+      def repository_names(repo)
+        name = repo["name"].to_s
+        full_name = repo["full_name"].to_s
+        full_name = "#{@owner}/#{name}" if full_name.empty? && !@owner.empty?
+        raise ProviderError, "Forgejo repository metadata is missing name/full_name" if name.empty? || full_name.empty?
+
+        [name, full_name]
+      end
+
+      def admin_permission(repo)
+        permissions = repo["permissions"]
+        admin = permissions["admin"] if permissions.is_a?(Hash)
+        return admin if admin.nil? || admin == true || admin == false
+
+        raise ProviderError, "Forgejo repository metadata has invalid admin permission"
       end
 
       def boolean_field!(repository, field)
