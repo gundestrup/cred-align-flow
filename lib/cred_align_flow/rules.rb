@@ -294,27 +294,39 @@ module CredAlignFlow
     end
 
     def validate_source_rules!(source_id, repositories)
-      unless source_id.is_a?(String) && !source_id.empty? && source_id.match?(SOURCE_ID_PATTERN)
-        raise ConfigError, "rules file has invalid source name #{source_id.inspect}"
-      end
+      validate_rule_source_id!(source_id)
       raise ConfigError, "rules for source #{source_id.inspect} must be a mapping" unless repositories.is_a?(Hash)
 
       repositories.each do |repository_name, secrets|
-        unless self.class.valid_repository_name?(repository_name)
-          raise ConfigError, "rules for #{source_id.inspect} must use exact owner/name repository keys"
-        end
-        raise ConfigError, "rules for #{repository_name.inspect} must be a mapping" unless secrets.is_a?(Hash)
-
-        secrets.each do |secret_name, action|
-          unless secret_name.is_a?(String) && secret_name.match?(SECRET_NAME_PATTERN)
-            raise ConfigError, "rule token names must be valid secret names (#{secret_name.inspect})"
-          end
-          unless ACTIONS.include?(action)
-            raise ConfigError,
-                  "rule for #{secret_name.inspect} on #{repository_name.inspect} must be default, include, exclude, or delete"
-          end
-        end
+        validate_repository_rules!(source_id, repository_name, secrets)
       end
+    end
+
+    def validate_rule_source_id!(source_id)
+      return if source_id.is_a?(String) && !source_id.empty? && source_id.match?(SOURCE_ID_PATTERN)
+
+      raise ConfigError, "rules file has invalid source name #{source_id.inspect}"
+    end
+
+    def validate_repository_rules!(source_id, repository_name, secrets)
+      unless self.class.valid_repository_name?(repository_name)
+        raise ConfigError, "rules for #{source_id.inspect} must use exact owner/name repository keys"
+      end
+      raise ConfigError, "rules for #{repository_name.inspect} must be a mapping" unless secrets.is_a?(Hash)
+
+      secrets.each do |secret_name, action|
+        validate_rule_entry!(secret_name, action, repository_name)
+      end
+    end
+
+    def validate_rule_entry!(secret_name, action, repository_name)
+      unless secret_name.is_a?(String) && secret_name.match?(SECRET_NAME_PATTERN)
+        raise ConfigError, "rule token names must be valid secret names (#{secret_name.inspect})"
+      end
+      return if ACTIONS.include?(action)
+
+      raise ConfigError,
+            "rule for #{secret_name.inspect} on #{repository_name.inspect} must be default, include, exclude, or delete"
     end
   end
 end

@@ -58,6 +58,38 @@ class CliTest < Minitest::Test
     end
   end
 
+  def test_help_command_prints_usage
+    with_workspace do |workspace|
+      stdout, _stderr, status = TestSupport.run_cli(workspace.fetch(:fake_gh), "help")
+
+      assert_predicate status, :success?
+      assert_includes stdout, "Usage:"
+    end
+  end
+
+  def test_unrecognized_command_word_fails_with_guidance
+    with_workspace do |workspace|
+      _stdout, stderr, status = invoke(workspace, "frobnicate")
+
+      assert_equal 1, status.exitstatus
+      assert_includes stderr, "expected one of"
+    end
+  end
+
+  def test_plan_rejects_unmatched_source_and_secret_filters
+    with_workspace do |workspace|
+      _stdout, stderr, status = invoke(workspace, "plan", extra_args: ["--source", "nomatch"])
+
+      assert_equal 1, status.exitstatus
+      assert_includes stderr, "no configured source matches --source"
+
+      _stdout, stderr, status = invoke(workspace, "plan", extra_args: ["--secret", "nomatch"])
+
+      assert_equal 1, status.exitstatus
+      assert_includes stderr, "no configured secret matches --secret"
+    end
+  end
+
   def test_unknown_option_fails_with_usage_error
     with_workspace do |workspace|
       _stdout, stderr, status = invoke(workspace, "doctor", "--bogus")

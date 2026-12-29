@@ -174,6 +174,44 @@ class ForgejoProviderTest < Minitest::Test
     assert_equal "Forgejo API https://forgejo.example/api/v1", adapter.cli_version
   end
 
+  def test_rejects_non_http_and_remote_plain_http_api_urls
+    {
+      "ftp://forgejo.example" => "must be an http(s) URL",
+      "http://forgejo.example" => "must use https for non-local hosts"
+    }.each do |api_url, fragment|
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Providers::Forgejo.new(
+          { "type" => "forgejo", "owner" => "example", "api_url" => api_url,
+            "auth_env" => "FORGEJO_TOKEN" },
+          {}
+        )
+      end
+
+      assert_includes error.message, fragment
+    end
+  end
+
+  def test_rejects_invalid_admin_permission_metadata
+    response = {
+      "id" => 42,
+      "name" => "repo",
+      "full_name" => "example/repo",
+      "private" => false,
+      "internal" => false,
+      "archived" => false,
+      "fork" => false,
+      "permissions" => { "admin" => "yes" }
+    }
+
+    with_http_server([{ body: response }]) do |adapter, _requests|
+      error = assert_raises(CredAlignFlow::ProviderError) do
+        adapter.repository("example/repo")
+      end
+
+      assert_includes error.message, "invalid admin permission"
+    end
+  end
+
   def test_readiness_does_not_echo_provider_response_fields
     with_http_server([{ body: { "version" => TEST_AUTH_TOKEN } }]) do |adapter, _requests|
       message = adapter.readiness
@@ -304,45 +342,12 @@ class ForgejoProviderTest < Minitest::Test
     server = TCPServer.new("127.0.0.1", 0)
     requests = Queue.new
     failures = Queue.new
-    response_specs = responses.dup
-    thread = Thread.new do
-      socket = nil
-      response_specs.each do |spec|
-        socket = server.accept
-        requests << read_request(socket)
-        status = spec.fetch(:status, 200)
-        payload = JSON.generate(spec.fetch(:body))
-        headers = {
-          "Content-Type" => "application/json",
-          "Content-Length" => payload.bytesize.to_s,
-          "Connection" => "close"
-        }.merge(spec.fetch(:headers, {}))
-        reason = { 200 => "OK", 401 => "Unauthorized", 403 => "Forbidden" }.fetch(status, "Error")
-        response = "HTTP/1.1 #{status} #{reason}\r\n"
-        headers.each { |name, value| response << "#{name}: #{value}\r\n" }
-        socket.write("#{response}\r\n#{payload}")
-        socket.close
-        socket = nil
-      end
-    rescue IOError => e
-      failures << e unless server.closed?
-    rescue StandardError => e
-      failures << e
-    ensure
-      socket.close if socket && !socket.closed?
-    end
+    thread = http_server_thread(server, responses.dup, requests, failures)
 
     saved_proxy_env = PROXY_ENV.to_h { |name| [name, ENV.fetch(name, nil)] }
     PROXY_ENV.each { |name| ENV.delete(name) }
     begin
-      source = {
-        "type" => "forgejo",
-        "owner" => "example",
-        "api_url" => "http://127.0.0.1:#{server.addr[1]}/api/v1",
-        "auth_env" => "FORGEJO_TEST_TOKEN"
-      }.merge(source_overrides)
-      adapter = CredAlignFlow::Providers::Forgejo.new(source, { "FORGEJO_TEST_TOKEN" => TEST_AUTH_TOKEN })
-      yield adapter, requests
+      yield forgejo_test_adapter(server, source_overrides), requests
     ensure
       server.close unless server.closed?
       thread.join(1)
@@ -353,6 +358,49 @@ class ForgejoProviderTest < Minitest::Test
       end
     end
     raise failures.pop unless failures.empty?
+  end
+
+  def http_server_thread(server, response_specs, requests, failures)
+    Thread.new do
+      socket = nil
+      response_specs.each do |spec|
+        socket = server.accept
+        requests << read_request(socket)
+        socket.write(http_response(spec))
+        socket.close
+        socket = nil
+      end
+    rescue IOError => e
+      failures << e unless server.closed?
+    rescue StandardError => e
+      failures << e
+    ensure
+      socket.close if socket && !socket.closed?
+    end
+  end
+
+  def http_response(spec)
+    status = spec.fetch(:status, 200)
+    payload = JSON.generate(spec.fetch(:body))
+    headers = {
+      "Content-Type" => "application/json",
+      "Content-Length" => payload.bytesize.to_s,
+      "Connection" => "close"
+    }.merge(spec.fetch(:headers, {}))
+    reason = { 200 => "OK", 401 => "Unauthorized", 403 => "Forbidden" }.fetch(status, "Error")
+    head = "HTTP/1.1 #{status} #{reason}\r\n"
+    headers.each { |name, value| head << "#{name}: #{value}\r\n" }
+    "#{head}\r\n#{payload}"
+  end
+
+  def forgejo_test_adapter(server, source_overrides)
+    source = {
+      "type" => "forgejo",
+      "owner" => "example",
+      "api_url" => "http://127.0.0.1:#{server.addr[1]}/api/v1",
+      "auth_env" => "FORGEJO_TEST_TOKEN"
+    }.merge(source_overrides)
+    CredAlignFlow::Providers::Forgejo.new(source, { "FORGEJO_TEST_TOKEN" => TEST_AUTH_TOKEN })
   end
 
   def read_request(socket)

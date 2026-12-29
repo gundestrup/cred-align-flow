@@ -12,47 +12,16 @@ module CredAlignFlow
     COMMANDS = %w[doctor inventory pull plan diff check apply prune ui scaffold help].freeze
 
     def run(argv)
-      return puts(VERSION) || 0 if contains_global_flag?(argv, %w[--version -v])
-      return puts(help_text) || 0 if argv.empty? || contains_global_flag?(argv, %w[--help -h])
+      exit_code = informational_exit(argv)
+      return exit_code if exit_code
 
-      command_index = find_command_index(argv)
-      unless command_index
-        return puts(help_text) || 0 if options_only?(argv)
-
-        warn "cred-align-flow: expected one of #{COMMANDS.join(', ')}; run `cred-align-flow help`"
-        return 1
-      end
-      command = argv.delete_at(command_index)
-      if command == "help"
-        raise OptionParser::ParseError, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
-
-        return puts(help_text) || 0
-      end
+      command = extract_command(argv)
+      return command if command.is_a?(Integer)
 
       options = parse_options(command, argv)
       config, state, env_values = load_context(options)
       validate_filters!(options, config)
-
-      case command
-      when "doctor"
-        return doctor(config, env_values, verify: options[:verify])
-      when "scaffold"
-        return scaffold_secrets(config, env_values, options)
-      when "ui"
-        editor = ConfigEditor.new(config_path: config.path, env_path: @env_path, state_path: state.path)
-        server = ConfigServer.new(editor: editor, port: options[:port] || ConfigServer::DEFAULT_PORT)
-        options[:stop] ? server.stop : server.start
-      when "inventory", "pull"
-        refresh_inventory(config, state, env_values, source_filter: options[:source])
-      when "plan", "diff", "check"
-        return run_plan_command(command, config, state, env_values, options)
-      when "apply"
-        return run_apply(config, state, env_values, options)
-      when "prune"
-        return run_prune(config, state, env_values, options)
-      end
-
-      0
+      dispatch_command(command, config, state, env_values, options)
     rescue Error, OptionParser::ParseError, SystemCallError => e
       warn "cred-align-flow: #{e.message}"
       1
@@ -75,6 +44,54 @@ module CredAlignFlow
 
     private
 
+    # --version/--help/bare invocation print and exit before any command
+    # is resolved; returns nil when real command processing should run.
+    def informational_exit(argv)
+      return puts(VERSION) || 0 if contains_global_flag?(argv, %w[--version -v])
+      return puts(help_text) || 0 if argv.empty? || contains_global_flag?(argv, %w[--help -h])
+
+      nil
+    end
+
+    # Removes the command word from argv and returns it, or an Integer
+    # exit code when no runnable command was given.
+    def extract_command(argv)
+      command_index = find_command_index(argv)
+      unless command_index
+        return puts(help_text) || 0 if options_only?(argv)
+
+        warn "cred-align-flow: expected one of #{COMMANDS.join(', ')}; run `cred-align-flow help`"
+        return 1
+      end
+      command = argv.delete_at(command_index)
+      return command unless command == "help"
+
+      raise OptionParser::ParseError, "unexpected arguments: #{argv.join(' ')}" unless argv.empty?
+
+      puts(help_text) || 0
+    end
+
+    def dispatch_command(command, config, state, env_values, options)
+      case command
+      when "doctor" then doctor(config, env_values, verify: options[:verify])
+      when "scaffold" then scaffold_secrets(config, env_values, options)
+      when "ui" then run_ui(config, state, options)
+      when "inventory", "pull"
+        refresh_inventory(config, state, env_values, source_filter: options[:source])
+        0
+      when "plan", "diff", "check" then run_plan_command(command, config, state, env_values, options)
+      when "apply" then run_apply(config, state, env_values, options)
+      when "prune" then run_prune(config, state, env_values, options)
+      end
+    end
+
+    def run_ui(config, state, options)
+      editor = ConfigEditor.new(config_path: config.path, env_path: @env_path, state_path: state.path)
+      server = ConfigServer.new(editor: editor, port: options[:port] || ConfigServer::DEFAULT_PORT)
+      options[:stop] ? server.stop : server.start
+      0
+    end
+
     def run_plan_command(command, config, state, env_values, options)
       load_inventory(config, state, env_values, options)
       planner = build_planner(config, state, env_values, options)
@@ -85,23 +102,36 @@ module CredAlignFlow
       planner.blocking_items(strict: options[:strict]).empty? ? 0 : 1
     end
 
-    def run_apply(config, state, env_values, options)
+    # Shared prelude for apply/prune: refresh the inventory, reload it,
+    # verify coverage and input stability, then plan. Returns the live
+    # state, the planner, the plan, and the input revision to re-verify
+    # after approval.
+    def prepare_mutable_plan(config, state, env_values, options)
       refresh_inventory(config, state, env_values, source_filter: options[:source],
                                                    context_filter: options[:context])
       state = State.new(state.path)
       ensure_inventory!(config, state, source_filter: options[:source], context_filter: options[:context])
       verify_loaded_inputs!(config, @env_path)
-      plan_revision = input_revision(config, @env_path, state.path)
       planner = build_planner(config, state, env_values, options)
-      plan = planner.plan
+      [state, planner, planner.plan, input_revision(config, @env_path, state.path)]
+    end
+
+    def run_apply(config, state, env_values, options)
+      state, planner, plan, plan_revision = prepare_mutable_plan(config, state, env_values, options)
       print_items(plan)
       validate_repo_filter!(options, config, state)
-      if options[:dry_run]
-        puts
-        puts "Dry run: no remote secrets were changed."
-        return 0
-      end
+      return report_dry_run if options[:dry_run]
 
+      execute_apply(config, state, env_values, options, planner, plan, plan_revision)
+    end
+
+    def report_dry_run
+      puts
+      puts "Dry run: no remote secrets were changed."
+      0
+    end
+
+    def execute_apply(config, state, env_values, options, planner, plan, plan_revision)
       actionable = planner.actionable_items(force: options[:force])
       blockers = apply_blockers(plan, options[:force])
       return report_outcomes([], blockers: blockers) if actionable.empty?
@@ -126,38 +156,45 @@ module CredAlignFlow
     # delete. Noninteractive runs must pass --yes, which approves every
     # printed deletion. Write items are never touched here.
     def run_prune(config, state, env_values, options)
-      refresh_inventory(config, state, env_values, source_filter: options[:source],
-                                                   context_filter: options[:context])
-      state = State.new(state.path)
-      ensure_inventory!(config, state, source_filter: options[:source], context_filter: options[:context])
-      verify_loaded_inputs!(config, @env_path)
-      plan_revision = input_revision(config, @env_path, state.path)
-      planner = build_planner(config, state, env_values, options)
-      plan = planner.plan
+      state, _planner, plan, plan_revision = prepare_mutable_plan(config, state, env_values, options)
       validate_repo_filter!(options, config, state)
 
       marked = plan.select { |item| item.action == "delete" }
-      if marked.empty?
-        puts "No remote secrets are marked for deletion by repository rules."
-        return 0
-      end
+      return report_no_prune_marks if marked.empty?
 
-      deletable, blocked = marked.partition { |item| provider_deletable?(config, item) }
-      print_items(marked)
-      blocked.each do |item|
-        puts "undeletable #{item.source} #{item.repository} #{item.context} #{item.secret}: " \
-             "the provider cannot delete secrets in this context"
-      end
+      deletable, blocked = prune_candidates(config, marked)
       return blocked.empty? ? 0 : 1 if deletable.empty?
-
-      unless options[:yes] || $stdin.tty?
-        warn "prune requires --yes when stdin is not interactive"
-        return 1
-      end
+      return 1 unless prune_input_allowed?(options)
 
       verify_plan_inputs!(config, @env_path, state.path, plan_revision)
       applier = Applier.new(config, state, env_values)
       confirm_prune_walk(deletable, applier, config, assume_yes: options[:yes])
+    end
+
+    def report_no_prune_marks
+      puts "No remote secrets are marked for deletion by repository rules."
+      0
+    end
+
+    def prune_candidates(config, marked)
+      deletable, blocked = marked.partition { |item| provider_deletable?(config, item) }
+      print_items(marked)
+      report_undeletable(blocked)
+      [deletable, blocked]
+    end
+
+    def report_undeletable(blocked)
+      blocked.each do |item|
+        puts "undeletable #{item.source} #{item.repository} #{item.context} #{item.secret}: " \
+             "the provider cannot delete secrets in this context"
+      end
+    end
+
+    def prune_input_allowed?(options)
+      return true if options[:yes] || $stdin.tty?
+
+      warn "prune requires --yes when stdin is not interactive"
+      false
     end
 
     # Walks the marked items one at a time. `n` skips a single item, a
@@ -166,14 +203,12 @@ module CredAlignFlow
     # re-verifies that the local inputs (including the rules file holding
     # the marks) did not change mid-walk.
     def confirm_prune_walk(deletable, applier, config, assume_yes:)
-      deleted = 0
-      skipped = 0
-      failed = 0
+      tally = { deleted: 0, skipped: 0, failed: 0 }
       cancelled = false
       deletable.each do |item|
         decision = assume_yes ? :yes : confirm_delete(item)
         if decision == :skip
-          skipped += 1
+          tally[:skipped] += 1
           next
         end
         if decision == :cancel
@@ -182,25 +217,32 @@ module CredAlignFlow
         end
 
         verify_loaded_inputs!(config, @env_path)
-        outcome = applier.delete_item(item)
-        case outcome.status
-        when "applied"
-          deleted += 1
-          puts "deleted #{outcome.item.source} #{outcome.item.repository} #{outcome.item.secret} (#{outcome.item.context})"
-        when "skipped"
-          skipped += 1
-          puts "skipped #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}"
-        else
-          failed += 1
-          puts "FAILED #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}"
-        end
+        tally_prune_outcome(tally, applier.delete_item(item))
       end
-      skipped += deletable.length - deleted - skipped - failed
-      puts "Prune: #{deleted} deleted" \
-           "#{"; #{skipped} left marked" unless skipped.zero?}" \
-           "#{"; #{failed} failed" unless failed.zero?}" \
+      tally[:skipped] += deletable.length - tally.values.sum
+      report_prune_summary(tally, cancelled)
+    end
+
+    def tally_prune_outcome(tally, outcome)
+      case outcome.status
+      when "applied"
+        tally[:deleted] += 1
+        puts "deleted #{outcome.item.source} #{outcome.item.repository} #{outcome.item.secret} (#{outcome.item.context})"
+      when "skipped"
+        tally[:skipped] += 1
+        puts "skipped #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}"
+      else
+        tally[:failed] += 1
+        puts "FAILED #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}"
+      end
+    end
+
+    def report_prune_summary(tally, cancelled)
+      puts "Prune: #{tally[:deleted]} deleted" \
+           "#{"; #{tally[:skipped]} left marked" unless tally[:skipped].zero?}" \
+           "#{"; #{tally[:failed]} failed" unless tally[:failed].zero?}" \
            "#{' (stopped early)' if cancelled}."
-      failed.zero? ? 0 : 1
+      tally[:failed].zero? ? 0 : 1
     end
 
     # One keypress per marked secret: y deletes, n skips, anything else —
@@ -369,17 +411,21 @@ module CredAlignFlow
       state_path = File.expand_path(options[:state] || config.state_file)
       config.validate_runtime_paths!(env_path: env_path, state_path: state_path)
       state = State.new(state_path)
-      unless Fingerprint.configured?
-        Fingerprint.configure!(
-          Fingerprint.default_key_file(env_path),
-          require_existing: Fingerprint.protected_records_present?(config, state)
-        )
-      end
+      configure_fingerprint!(config, state, env_path)
       @env_path = env_path
       @config_input_revision = input_revision(config, env_path)
       env_values = Dotenv.load(env_path)
       verify_loaded_inputs!(config, env_path)
       [config, state, env_values]
+    end
+
+    def configure_fingerprint!(config, state, env_path)
+      return if Fingerprint.configured?
+
+      Fingerprint.configure!(
+        Fingerprint.default_key_file(env_path),
+        require_existing: Fingerprint.protected_records_present?(config, state)
+      )
     end
 
     # Rules for tokens or sources removed from the YAML can never fire,
@@ -396,16 +442,17 @@ module CredAlignFlow
 
     def input_revision(config, env_path, state_path = nil)
       paths = [config.path, config.rules.path, env_path, Fingerprint.default_key_file(env_path), state_path].compact.uniq
-      inputs = paths.map do |path|
-        expanded = File.expand_path(path)
-        content = File.binread(expanded)
-        [expanded, Fingerprint.digest("apply-input:#{expanded}", content)]
-      rescue Errno::ENOENT
-        [expanded, nil]
-      end
+      inputs = paths.map { |path| input_file_digest(path) }
       Digest::SHA256.hexdigest(JSON.generate(inputs))
     rescue SystemCallError => e
       raise ConfigError, "could not verify local apply inputs (#{e.class})"
+    end
+
+    def input_file_digest(path)
+      expanded = File.expand_path(path)
+      [expanded, Fingerprint.digest("apply-input:#{expanded}", File.binread(expanded))]
+    rescue Errno::ENOENT
+      [expanded, nil]
     end
 
     def verify_loaded_inputs!(config, env_path)
@@ -423,26 +470,42 @@ module CredAlignFlow
     # Source/secret/context filters match configured names here; repository
     # filters are checked against refreshed inventory after provider reads.
     def validate_filters!(options, config)
-      if options[:source] && config.source_ids.none? { |id| Selector.matches_filter?(options[:source], id) }
-        raise ConfigError, "no configured source matches --source #{options[:source].inspect}"
-      end
+      validate_source_filter!(options, config)
+      validate_secret_filter!(options, config)
+      validate_context_filter!(options, config)
+    end
 
-      if options[:secret]
-        names = config.secrets.map { |secret| secret.fetch("name") }
-        if names.none? { |name| Selector.matches_filter?(options[:secret], name) }
-          raise ConfigError, "no configured secret matches --secret #{options[:secret].inspect}"
-        end
-      end
+    def validate_source_filter!(options, config)
+      return unless options[:source]
+      return if config.source_ids.any? { |id| Selector.matches_filter?(options[:source], id) }
+
+      raise ConfigError, "no configured source matches --source #{options[:source].inspect}"
+    end
+
+    def validate_secret_filter!(options, config)
+      return unless options[:secret]
+
+      names = config.secrets.map { |secret| secret.fetch("name") }
+      return if names.any? { |name| Selector.matches_filter?(options[:secret], name) }
+
+      raise ConfigError, "no configured secret matches --secret #{options[:secret].inspect}"
+    end
+
+    def validate_context_filter!(options, config)
       return unless options[:context]
 
-      source_ids = config.source_ids.select { |source_id| Selector.matches_filter?(options[:source], source_id) }
-      contexts = source_ids.flat_map do |source_id|
-        adapter = Providers.adapter_for(config.source(source_id)["type"])
-        adapter ? adapter::CONTEXTS : []
-      end.uniq
+      contexts = configured_contexts(config, options[:source])
       return if contexts.any? { |context| Selector.matches_filter?(options[:context], context) }
 
       raise ConfigError, "no provider context matches --context #{options[:context].inspect}"
+    end
+
+    def configured_contexts(config, source_filter)
+      config.source_ids.select { |source_id| Selector.matches_filter?(source_filter, source_id) }
+            .flat_map do |source_id|
+              adapter = Providers.adapter_for(config.source(source_id)["type"])
+              adapter ? adapter::CONTEXTS : []
+            end.uniq
     end
 
     def validate_repo_filter!(options, config, state)
@@ -472,15 +535,17 @@ module CredAlignFlow
         source_filter: source_filter,
         context_filter: context_filter
       )
-      refreshed.each do |source_id|
-        selected = state.selected_repositories(source_id).length
-        total = state.data.dig("sources", source_id, "repositories")&.length || 0
-        label = config.repositories_config(source_id)["include"].empty? ? "discovered" : "configured"
-        truncated = state.data.dig("sources", source_id, "truncated") ? " (may be truncated at the provider limit)" : ""
-        puts "#{source_id}: #{label} #{total} repositories; #{selected} selected#{truncated}"
-      end
+      refreshed.each { |source_id| report_refreshed_source(config, state, source_id) }
       puts "No configured sources matched #{source_filter.inspect}." if refreshed.empty?
       puts "Inventory written to #{state.path}"
+    end
+
+    def report_refreshed_source(config, state, source_id)
+      selected = state.selected_repositories(source_id).length
+      total = state.data.dig("sources", source_id, "repositories")&.length || 0
+      label = config.repositories_config(source_id)["include"].empty? ? "discovered" : "configured"
+      truncated = state.data.dig("sources", source_id, "truncated") ? " (may be truncated at the provider limit)" : ""
+      puts "#{source_id}: #{label} #{total} repositories; #{selected} selected#{truncated}"
     end
 
     def ensure_inventory!(config, state, source_filter: nil, context_filter: nil)
@@ -489,23 +554,34 @@ module CredAlignFlow
       raise StateError, "No cached inventory for #{missing.join(', ')}; run inventory first" unless missing.empty?
 
       expected.each do |source_id|
-        status = InventoryCheck.source_status(config, state, source_id)
-        if status["state"] == "stale"
-          raise StateError,
-                "Cached inventory for #{source_id} is stale (#{status['reasons'].join('; ')}); " \
-                "run inventory again before planning"
-        end
-
-        needed = config.contexts_for_source(source_id)
-        needed = needed.select { |context| Selector.matches_filter?(context_filter, context) } if context_filter
-        uncovered = needed & status["missing_contexts"]
-        next if uncovered.empty?
-
-        covered = needed - uncovered
-        raise StateError,
-              "Cached inventory for #{source_id} does not cover #{uncovered.join(', ')}" \
-              "#{" (covers #{covered.join(', ')})" unless covered.empty?}; run inventory again first"
+        ensure_source_inventory!(config, state, source_id, context_filter)
       end
+    end
+
+    def ensure_source_inventory!(config, state, source_id, context_filter)
+      status = InventoryCheck.source_status(config, state, source_id)
+      ensure_fresh_inventory!(source_id, status)
+      ensure_context_coverage!(config, source_id, status, context_filter)
+    end
+
+    def ensure_fresh_inventory!(source_id, status)
+      return unless status["state"] == "stale"
+
+      raise StateError,
+            "Cached inventory for #{source_id} is stale (#{status['reasons'].join('; ')}); " \
+            "run inventory again before planning"
+    end
+
+    def ensure_context_coverage!(config, source_id, status, context_filter)
+      needed = config.contexts_for_source(source_id)
+      needed = needed.select { |context| Selector.matches_filter?(context_filter, context) } if context_filter
+      uncovered = needed & status["missing_contexts"]
+      return if uncovered.empty?
+
+      covered = needed - uncovered
+      raise StateError,
+            "Cached inventory for #{source_id} does not cover #{uncovered.join(', ')}" \
+            "#{" (covers #{covered.join(', ')})" unless covered.empty?}; run inventory again first"
     end
 
     def build_planner(config, state, env_values, options)
@@ -553,22 +629,34 @@ module CredAlignFlow
         digests_only: options[:digests_only], action: config.scaffold_action
       )
 
-      ignored = scaffolder.ignore!(ignored_names)
-      unless ignored.empty?
-        puts "Added #{ignored.length} name#{'s' unless ignored.length == 1} to ignored_env_names: #{ignored.join(', ')}"
-        config = Config.new(config.path)
-        scaffolder = Scaffolder.new(config.path)
-      end
-      unless names.empty?
-        pending = scaffolder.candidates(env_values, config)
-        unknown = names - pending
-        raise ConfigError, "env names ceased to be eligible for import: #{unknown.join(', ')}" unless unknown.empty?
-
-        announce_scaffold(mode, names, target_scope)
-      end
+      config, scaffolder, ignored = apply_scaffold_ignores(config, scaffolder, ignored_names)
+      confirm_scaffold_selection(scaffolder, config, env_values, names, mode, target_scope)
 
       result = scaffolder.apply!(names, config, env_values, targets: target_scope, mode: mode)
       report_scaffold_result(result, config, ignored, eligible, mode)
+    end
+
+    # --ignore names are recorded before the import so the env file is
+    # stable afterwards; new ignores change the config, so both it and
+    # the scaffolder are reloaded.
+    def apply_scaffold_ignores(config, scaffolder, ignored_names)
+      ignored = scaffolder.ignore!(ignored_names)
+      return [config, scaffolder, ignored] if ignored.empty?
+
+      puts "Added #{ignored.length} name#{'s' unless ignored.length == 1} to ignored_env_names: #{ignored.join(', ')}"
+      [Config.new(config.path), Scaffolder.new(config.path), ignored]
+    end
+
+    # Rechecks that the names resolved before the ignore-list update are
+    # still importable candidates, then announces the planned additions.
+    def confirm_scaffold_selection(scaffolder, config, env_values, names, mode, target_scope)
+      return if names.empty?
+
+      pending = scaffolder.candidates(env_values, config)
+      unknown = names - pending
+      raise ConfigError, "env names ceased to be eligible for import: #{unknown.join(', ')}" unless unknown.empty?
+
+      announce_scaffold(mode, names, target_scope)
     end
 
     def validate_scaffold_options!(options, only, targets)
@@ -586,14 +674,13 @@ module CredAlignFlow
       if only.nil?
         raise ConfigError, "--target requires --only so imported env names are explicit" unless targets.empty?
 
-        unless digests_only || eligible.empty?
-          return [warn_unimportable(eligible), [], action.to_sym] if action != "default"
-
-          puts "Unimported env names: #{eligible.map { |name| annotate_unimportable(name) }.join(', ')}"
-          puts "No active entries were added. Use --only NAMES and repeat --target 'SOURCE|CONTEXT|OWNER/REPO' per destination."
-        end
-        return [[], [], :none]
+        return untargeted_scaffold_selection(eligible, digests_only: digests_only, action: action)
       end
+
+      targeted_scaffold_selection(scaffolder, config, eligible, only, targets, action)
+    end
+
+    def targeted_scaffold_selection(scaffolder, config, eligible, only, targets, action)
       raise ConfigError, "--only requires at least one env name" if only.empty?
 
       unknown = only - eligible
@@ -603,6 +690,19 @@ module CredAlignFlow
       raise ConfigError, "scaffold imports require at least one explicit --target" if action == "default"
 
       [warn_unimportable(only), [], action.to_sym]
+    end
+
+    # No --only names: list-only runs report the unimported env names,
+    # import/auto actions import every eligible name under the action's
+    # defaults, and --digests-only refreshes digests without importing.
+    def untargeted_scaffold_selection(eligible, digests_only:, action:)
+      unless digests_only || eligible.empty?
+        return [warn_unimportable(eligible), [], action.to_sym] if action != "default"
+
+        puts "Unimported env names: #{eligible.map { |name| annotate_unimportable(name) }.join(', ')}"
+        puts "No active entries were added. Use --only NAMES and repeat --target 'SOURCE|CONTEXT|OWNER/REPO' per destination."
+      end
+      [[], [], :none]
     end
 
     # Bulk imports warn-and-skip names that can never become a managed
@@ -622,18 +722,23 @@ module CredAlignFlow
     end
 
     def announce_scaffold(mode, names, target_scope)
+      announce_scaffold_mode(mode, names.length, target_scope)
+      names.each { |name| puts "  #{name}" }
+    end
+
+    def announce_scaffold_mode(mode, count, target_scope)
+      entries = "entr#{count == 1 ? 'y' : 'ies'}"
       case mode
       when :import
-        puts "Will add #{names.length} commented scaffold draft entr#{names.length == 1 ? 'y' : 'ies'} " \
+        puts "Will add #{count} commented scaffold draft #{entries} " \
              "(uncomment each entry to activate it):"
       when :auto
-        puts "Will add #{names.length} minimal inactive secret entr#{names.length == 1 ? 'y' : 'ies'} " \
+        puts "Will add #{count} minimal inactive secret #{entries} " \
              "(assigned nowhere until the config UI grants scope):"
       else
-        puts "Will add #{names.length} active secret entr#{names.length == 1 ? 'y' : 'ies'} for exact targets:"
+        puts "Will add #{count} active secret #{entries} for exact targets:"
         target_scope.each { |source, context, repository| puts "  #{source} #{context} #{repository}" }
       end
-      names.each { |name| puts "  #{name}" }
     end
 
     def report_scaffold_result(result, config, ignored, eligible, mode)
@@ -645,48 +750,49 @@ module CredAlignFlow
         return 0
       end
 
-      unless added.empty?
-        count = "#{added.length} secret entr#{added.length == 1 ? 'y' : 'ies'}"
-        case mode
-        when :import
-          puts "Scaffolded #{count} as commented drafts into #{config.path}:"
-          puts "Entries stay inactive until each draft block is uncommented."
-        when :auto
-          puts "Scaffolded #{count} inactive into #{config.path}; " \
-               "assign scope in the config UI to enable."
-        else
-          puts "Scaffolded #{count} active into #{config.path}."
-          puts "Entries are active only for the exact targets listed above."
-        end
-      end
+      report_scaffold_added(added, config, mode) unless added.empty?
+      report_scaffold_digests(digests, skipped)
+      report_scaffold_unimportable(result["unimportable"] || {})
+      0
+    end
+
+    def report_scaffold_digests(digests, skipped)
       unless digests.empty?
         puts "Updated value digests for #{digests.length} secret#{'s' unless digests.length == 1}:"
         digests.each { |name| puts "  #{name}" }
       end
-      unless skipped.empty?
-        puts "Could not update digests for #{skipped.length} secret#{'s' unless skipped.length == 1} " \
-             "(entry format not editable): #{skipped.join(', ')}"
+      return if skipped.empty?
+
+      puts "Could not update digests for #{skipped.length} secret#{'s' unless skipped.length == 1} " \
+           "(entry format not editable): #{skipped.join(', ')}"
+    end
+
+    def report_scaffold_added(added, config, mode)
+      count = "#{added.length} secret entr#{added.length == 1 ? 'y' : 'ies'}"
+      case mode
+      when :import
+        puts "Scaffolded #{count} as commented drafts into #{config.path}:"
+        puts "Entries stay inactive until each draft block is uncommented."
+      when :auto
+        puts "Scaffolded #{count} inactive into #{config.path}; " \
+             "assign scope in the config UI to enable."
+      else
+        puts "Scaffolded #{count} active into #{config.path}."
+        puts "Entries are active only for the exact targets listed above."
       end
-      unimportable = result["unimportable"] || {}
-      unless unimportable.empty?
-        puts "Skipped unimportable env name#{'s' unless unimportable.length == 1}:"
-        unimportable.each { |name, reason| puts "  #{name}: #{reason}" }
-      end
-      0
+    end
+
+    def report_scaffold_unimportable(unimportable)
+      return if unimportable.empty?
+
+      puts "Skipped unimportable env name#{'s' unless unimportable.length == 1}:"
+      unimportable.each { |name, reason| puts "  #{name}: #{reason}" }
     end
 
     def doctor(config, env_values, verify: false)
-      puts "Config: #{config.path}"
-      puts "Env file: #{@env_path}#{' (not found)' unless File.exist?(@env_path)}"
-      puts "State: #{config.state_file}"
-      puts "Rules: #{config.rules_file}"
-      puts "Sources: #{config.source_ids.join(', ')}"
-      puts "Secrets configured: #{config.secrets.length}"
+      report_doctor_environment(config)
 
-      missing_auth = config.source_ids.select do |source_id|
-        auth_ref = config.source(source_id)["auth_env"]
-        auth_ref && env_values[auth_ref].to_s.empty? && CredAlignFlow.environment[auth_ref].to_s.empty?
-      end
+      missing_auth = missing_auth_sources(config, env_values)
       problems = report_missing_auth(config, missing_auth)
       problems += report_missing_values(config, env_values)
       problems += report_digest_status(config, env_values)
@@ -694,6 +800,22 @@ module CredAlignFlow
         problems += check_doctor_provider(config, env_values, source_id, missing_auth, verify)
       end
       problems.zero? ? 0 : 1
+    end
+
+    def report_doctor_environment(config)
+      puts "Config: #{config.path}"
+      puts "Env file: #{@env_path}#{' (not found)' unless File.exist?(@env_path)}"
+      puts "State: #{config.state_file}"
+      puts "Rules: #{config.rules_file}"
+      puts "Sources: #{config.source_ids.join(', ')}"
+      puts "Secrets configured: #{config.secrets.length}"
+    end
+
+    def missing_auth_sources(config, env_values)
+      config.source_ids.select do |source_id|
+        auth_ref = config.source(source_id)["auth_env"]
+        auth_ref && env_values[auth_ref].to_s.empty? && CredAlignFlow.environment[auth_ref].to_s.empty?
+      end
     end
 
     def report_missing_auth(config, missing_auth)
@@ -723,17 +845,8 @@ module CredAlignFlow
       end
 
       provider = Providers.build(config.source(source_id), env_values)
-      line = "#{source_id}: #{provider.cli_version || 'provider CLI unavailable'}"
-      unless provider.writable?
-        line += provider.owner_scope_writable? ? " (pull-only for repositories; owner-scope writes enabled)" : " (pull-only)"
-      end
-      puts line
-      problems = 0
-      if verify
-        readiness = provider.readiness
-        puts "  readiness: #{readiness || 'probe unavailable'}"
-        problems += 1 if readiness.nil? || readiness.start_with?("not authenticated:", "gh unavailable:")
-      end
+      puts doctor_provider_line(source_id, provider)
+      problems = verify ? doctor_readiness_problems(provider) : 0
       config.secrets.each do |secret|
         next unless config.secret_applies_to_source?(secret, source_id)
 
@@ -742,19 +855,24 @@ module CredAlignFlow
       problems
     end
 
+    def doctor_provider_line(source_id, provider)
+      line = "#{source_id}: #{provider.cli_version || 'provider CLI unavailable'}"
+      return line if provider.writable?
+
+      line + (provider.owner_scope_writable? ? " (pull-only for repositories; owner-scope writes enabled)" : " (pull-only)")
+    end
+
+    def doctor_readiness_problems(provider)
+      readiness = provider.readiness
+      puts "  readiness: #{readiness || 'probe unavailable'}"
+      readiness.nil? || readiness.start_with?("not authenticated:", "gh unavailable:") ? 1 : 0
+    end
+
     def report_digest_status(config, env_values)
       statuses = config.secrets.group_by { |secret| config.value_digest_status(secret, env_values) }
-      current = statuses.fetch(:current, []).length
-      changed = statuses.fetch(:changed, [])
-      missing = statuses.fetch(:missing, [])
+      puts digest_status_line(statuses)
+      report_changed_digests(statuses.fetch(:changed, []))
       unverifiable = statuses.fetch(:unverifiable, [])
-      unrecorded = statuses.fetch(:unrecorded, []).length
-      puts "Value digests: #{current} current, #{changed.length} changed, " \
-           "#{missing.length} missing value, #{unverifiable.length} unverifiable, #{unrecorded} unrecorded"
-      unless changed.empty?
-        puts "Values changed since the recorded digest (run apply to push, scaffold to re-record):"
-        changed.each { |secret| puts "  #{secret.fetch('name')}" }
-      end
       unverifiable.each { |secret| puts "  unverifiable (fingerprint key unavailable): #{secret.fetch('name')}" }
       # Changed digests and missing values are warnings — `check` is the CI
       # gate; doctor fails only for structural problems. Missing values are
@@ -762,23 +880,45 @@ module CredAlignFlow
       unverifiable.empty? ? 0 : 1
     end
 
+    def digest_status_line(statuses)
+      "Value digests: #{statuses.fetch(:current, []).length} current, " \
+        "#{statuses.fetch(:changed, []).length} changed, " \
+        "#{statuses.fetch(:missing, []).length} missing value, " \
+        "#{statuses.fetch(:unverifiable, []).length} unverifiable, " \
+        "#{statuses.fetch(:unrecorded, []).length} unrecorded"
+    end
+
+    def report_changed_digests(changed)
+      return if changed.empty?
+
+      puts "Values changed since the recorded digest (run apply to push, scaffold to re-record):"
+      changed.each { |secret| puts "  #{secret.fetch('name')}" }
+    end
+
     def report_outcomes(outcomes, blockers: [])
       applied = outcomes.select { |outcome| outcome.status == "applied" }
       skipped = outcomes.select { |outcome| outcome.status == "skipped" }
       failed = outcomes.select { |outcome| outcome.status == "failed" }
       puts
+      print_outcome_lines(applied, blockers, skipped, failed)
+      report_outcome_summary(applied.length, skipped.length + blockers.length, failed.length)
+      blockers.empty? && skipped.empty? && failed.empty? ? 0 : 1
+    end
+
+    def print_outcome_lines(applied, blockers, skipped, failed)
       applied.each { |outcome| puts "applied #{outcome.item.source} #{outcome.item.repository} #{outcome.item.secret}" }
       blockers.each do |item|
         puts "blocked #{item.source} #{item.repository} #{item.secret}: #{item.detail}"
       end
       skipped.each { |outcome| puts "skipped #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}" }
       failed.each { |outcome| puts "FAILED #{outcome.item.repository} #{outcome.item.secret}: #{outcome.detail}" }
-      skipped_count = skipped.length + blockers.length
-      puts "Applied #{applied.length} secret update#{'s' unless applied.length == 1}" \
+    end
+
+    def report_outcome_summary(applied_count, skipped_count, failed_count)
+      puts "Applied #{applied_count} secret update#{'s' unless applied_count == 1}" \
            "#{"; #{skipped_count} blocked or skipped" unless skipped_count.zero?}" \
-           "#{"; #{failed.length} failed" unless failed.empty?}."
-      puts "No changes needed." if applied.empty? && skipped_count.zero? && failed.empty?
-      blockers.empty? && skipped.empty? && failed.empty? ? 0 : 1
+           "#{"; #{failed_count} failed" unless failed_count.zero?}."
+      puts "No changes needed." if applied_count.zero? && skipped_count.zero? && failed_count.zero?
     end
 
     def print_items(items)
@@ -791,13 +931,15 @@ module CredAlignFlow
       puts format(row_format, action: "ACTION", source: "SOURCE", repository: "REPOSITORY",
                               context: "CONTEXT", secret: "SECRET", detail: "DETAIL")
       puts "-" * 132
-      items.each do |item|
-        puts format(row_format, action: item.action, source: item.source, repository: item.repository,
-                                context: item.context, secret: item.secret, detail: item.detail)
-      end
+      items.each { |item| print_item_row(row_format, item) }
 
       puts
       puts items.group_by(&:action).sort.map { |action, grouped| "#{action}: #{grouped.length}" }.join(", ")
+    end
+
+    def print_item_row(row_format, item)
+      puts format(row_format, action: item.action, source: item.source, repository: item.repository,
+                              context: item.context, secret: item.secret, detail: item.detail)
     end
 
     def help_text

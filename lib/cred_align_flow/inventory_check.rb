@@ -48,22 +48,27 @@ module CredAlignFlow
 
     def stale_reasons(config, state, source_id, node = nil)
       node ||= state.data.dig("sources", source_id)
-      reasons = []
-      identity = state.source_identity(source_id)
-      if identity.nil? || identity.empty?
-        reasons << "source identity was not recorded for this snapshot"
-      elsif identity != config.source_key(source_id)
-        reasons << "the source endpoint or account changed since this snapshot"
-      end
-      selection = node && node["selection"]
-      if selection.nil?
-        reasons << "repository selection settings were not recorded for this snapshot"
-      elsif selection != selection_fingerprint(config, source_id)
-        reasons << "repository selection settings changed since this snapshot"
-      end
+      reasons = identity_reasons(config, state, source_id)
+      reasons.concat(selection_reasons(config, source_id, node))
       reasons.concat(discovery_age_reasons(node))
       reasons << "repository discovery may be truncated at the provider limit" if node && node["truncated"]
       reasons
+    end
+
+    def identity_reasons(config, state, source_id)
+      identity = state.source_identity(source_id)
+      return ["source identity was not recorded for this snapshot"] if identity.nil? || identity.empty?
+      return [] if identity == config.source_key(source_id)
+
+      ["the source endpoint or account changed since this snapshot"]
+    end
+
+    def selection_reasons(config, source_id, node)
+      selection = node && node["selection"]
+      return ["repository selection settings were not recorded for this snapshot"] if selection.nil?
+      return [] if selection == selection_fingerprint(config, source_id)
+
+      ["repository selection settings changed since this snapshot"]
     end
 
     def discovery_age_reasons(node)

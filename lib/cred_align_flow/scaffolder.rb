@@ -13,26 +13,29 @@ module CredAlignFlow
       raise ConfigError, "scaffold imports require at least one explicit --target" if @targets.empty?
 
       normalized = @targets.map { |target| normalize_target(target) }.uniq
-      source_contexts = normalized.group_by { |target| target.fetch(:source) }.transform_values do |entries|
-        entries.map { |target| target.fetch(:context) }.uniq.sort
-      end
+      source_contexts = source_context_map(normalized)
       source_ids_by_type = source_contexts.keys.group_by { |source_id| @config.source(source_id).fetch("type") }
       validate_provider_contexts!(source_contexts, source_ids_by_type)
       validate_repository_contexts!(normalized)
-
-      {
-        sources: source_contexts.keys,
-        targets: source_ids_by_type.to_h { |type, ids| [type, source_contexts.fetch(ids.first)] },
-        repositories: normalized.group_by { |target| target.fetch(:source) }.transform_values do |entries|
-          entries.map { |target| target.fetch(:repository) }.uniq.sort
-        end,
-        tuples: normalized.map do |target|
-          [target.fetch(:source), target.fetch(:context), target.fetch(:repository)]
-        end
-      }
+      resolved_scope(normalized, source_contexts, source_ids_by_type)
     end
 
     private
+
+    def source_context_map(normalized)
+      normalized.group_by { |target| target.fetch(:source) }
+                .transform_values { |entries| entries.map { |target| target.fetch(:context) }.uniq.sort }
+    end
+
+    def resolved_scope(normalized, source_contexts, source_ids_by_type)
+      {
+        sources: source_contexts.keys,
+        targets: source_ids_by_type.to_h { |type, ids| [type, source_contexts.fetch(ids.first)] },
+        repositories: normalized.group_by { |target| target.fetch(:source) }
+                                .transform_values { |entries| entries.map { |target| target.fetch(:repository) }.uniq.sort },
+        tuples: normalized.map { |target| target.values_at(:source, :context, :repository) }
+      }
+    end
 
     def normalize_target(target)
       unless target.is_a?(Array) && target.length == 3 && target.all? { |value| value.is_a?(String) && !value.empty? }
@@ -41,20 +44,30 @@ module CredAlignFlow
 
       source_id, context, repository = target
       source = @config.source(source_id)
-      adapter = Providers.adapter_for(source.fetch("type"))
-      raise ConfigError, "unsupported scaffold source #{source_id}" unless adapter
-      raise ConfigError, "#{source_id} is pull-only and cannot be a scaffold destination" unless adapter::WRITABLE
-      unless adapter::CONTEXTS.include?(context)
-        raise ConfigError, "#{context.inspect} is not a supported context for #{source_id}"
-      end
-      if adapter.owner_scoped_context?(context)
-        raise ConfigError, "#{context.inspect} targets the account scope for #{source_id}; --target names repositories"
-      end
+      adapter = target_adapter(source_id, source)
+      validate_target_context!(adapter, source_id, context)
       unless Rules.valid_repository_name?(repository)
         raise ConfigError, "scaffold repository targets must be exact owner/name pairs"
       end
 
       { source: source_id, type: source.fetch("type"), context: context, repository: repository }
+    end
+
+    def target_adapter(source_id, source)
+      adapter = Providers.adapter_for(source.fetch("type"))
+      raise ConfigError, "unsupported scaffold source #{source_id}" unless adapter
+      raise ConfigError, "#{source_id} is pull-only and cannot be a scaffold destination" unless adapter::WRITABLE
+
+      adapter
+    end
+
+    def validate_target_context!(adapter, source_id, context)
+      unless adapter::CONTEXTS.include?(context)
+        raise ConfigError, "#{context.inspect} is not a supported context for #{source_id}"
+      end
+      return unless adapter.owner_scoped_context?(context)
+
+      raise ConfigError, "#{context.inspect} targets the account scope for #{source_id}; --target names repositories"
     end
 
     def validate_provider_contexts!(source_contexts, source_ids_by_type)
@@ -241,9 +254,7 @@ module CredAlignFlow
       end
     end
 
-    def quote(value)
-      value.to_s.inspect
-    end
+    def quote(value) = value.to_s.inspect
   end
 
   # Appends active secret-entry scaffolds to the YAML config for explicitly
@@ -315,23 +326,7 @@ module CredAlignFlow
         additions = names.uniq - config.ignored_env_names
         next [] if additions.empty?
 
-        lines = @text.lines
-        index = lines.index { |line| line.match?(/^ignored_env_names:/) }
-        new_text =
-          if index
-            line = lines[index]
-            if line.match?(/\[\s*\]\s*(#.*)?$/)
-              lines[index] = "ignored_env_names:#{" #{line[/#.*/].strip}" if line[/#.*/]}\n"
-            elsif line.match?(/[\[{]/)
-              raise ConfigError,
-                    "flow-style `ignored_env_names:` is not supported; use a block list"
-            end
-
-            boundary = top_level_end(lines, index)
-            (lines[0...boundary] + additions.map { |name| "  - #{quote(name)}\n" } + lines[boundary..]).join
-          else
-            "#{lines.join.sub(/\n?\z/, "\n")}\nignored_env_names:\n#{additions.map { |name| "  - #{quote(name)}\n" }.join}"
-          end
+        new_text = ignored_names_text(@text.lines, additions)
         validate_generated!(new_text)
         write_atomically(new_text)
         @text = new_text
@@ -341,6 +336,25 @@ module CredAlignFlow
 
     private
 
+    def ignored_names_text(lines, additions)
+      index = lines.index { |line| line.match?(/^ignored_env_names:/) }
+      unless index
+        return "#{lines.join.sub(/\n?\z/, "\n")}\nignored_env_names:\n" \
+               "#{additions.map { |name| "  - #{quote(name)}\n" }.join}"
+      end
+
+      line = lines[index]
+      if line.match?(/\[\s*\]\s*(#.*)?$/)
+        lines[index] = "ignored_env_names:#{" #{line[/#.*/].strip}" if line[/#.*/]}\n"
+      elsif line.match?(/[\[{]/)
+        raise ConfigError,
+              "flow-style `ignored_env_names:` is not supported; use a block list"
+      end
+
+      boundary = top_level_end(lines, index)
+      (lines[0...boundary] + additions.map { |name| "  - #{quote(name)}\n" } + lines[boundary..]).join
+    end
+
     def apply_locked(names, config, env_values, targets, at, mode)
       names = names.uniq
       unknown = names - candidate_names(env_values, config)
@@ -349,25 +363,28 @@ module CredAlignFlow
       names, rejected = partition_importable(names, bulk: targets.empty?)
 
       scope = names.empty? ? nil : scope_for_mode(config, targets, mode)
+      builder = names.empty? ? nil : ScaffoldEntry.new(config, env_values, scope, at)
       lines = @text.lines
       digest_sync = sync_digests(lines, config, env_values)
-      result =
-        if names.empty?
-          replace_text!(lines.join) unless digest_sync["digests"].empty?
-          empty_result(digest_sync)
-        else
-          insertion = secrets_insertion(lines)
-          indent = insertion[:index] ? list_item_indent(lines, insertion[:index]) : 2
-          entry_builder = ScaffoldEntry.new(config, env_values, scope, at)
-          blocks = names.map { |name| entry_builder.render(name, indent, mode: mode) }
-          new_text = inserted_text(lines, insertion, blocks)
-          # Commented drafts are not real secret entries, so the
-          # generated document cannot assert their names.
-          replace_text!(new_text, mode == :import ? [] : names)
-          { "added" => names }.merge(digest_sync)
-        end
+      result = apply_names_result(lines, builder, names, mode, digest_sync)
       result["unimportable"] = rejected unless rejected.empty?
       result
+    end
+
+    def apply_names_result(lines, builder, names, mode, digest_sync)
+      if names.empty?
+        replace_text!(lines.join) unless digest_sync["digests"].empty?
+        return empty_result(digest_sync)
+      end
+
+      insertion = secrets_insertion(lines)
+      indent = insertion[:index] ? list_item_indent(lines, insertion[:index]) : 2
+      blocks = names.map { |name| builder.render(name, indent, mode: mode) }
+      new_text = inserted_text(lines, insertion, blocks)
+      # Commented drafts are not real secret entries, so the
+      # generated document cannot assert their names.
+      replace_text!(new_text, mode == :import ? [] : names)
+      { "added" => names }.merge(digest_sync)
     end
 
     # Bulk imports report-and-skip names that can never become a
@@ -403,9 +420,7 @@ module CredAlignFlow
       @text = new_text
     end
 
-    def empty_result(digest_sync)
-      { "added" => [] }.merge(digest_sync)
-    end
+    def empty_result(digest_sync) = { "added" => [] }.merge(digest_sync)
 
     def validate_config_path!(config)
       return if config.path == @config_path
@@ -434,9 +449,7 @@ module CredAlignFlow
       end
     end
 
-    def scope_for(config, targets)
-      ScaffoldTargetScope.new(config, targets).resolve
-    end
+    def scope_for(config, targets) = ScaffoldTargetScope.new(config, targets).resolve
 
     def scope_for_mode(config, targets, mode)
       return scope_for(config, targets) if mode == :targeted || targets.any?
@@ -469,9 +482,7 @@ module CredAlignFlow
     # Generated YAML always double-quotes scalars, so commas, colons,
     # spaces, and YAML-significant characters in names or source IDs can
     # never corrupt the document.
-    def quote(value)
-      value.to_s.inspect
-    end
+    def quote(value) = value.to_s.inspect
 
     # Finds the top-level `secrets:` key and classifies how entries can be
     # appended. Anything the inserter cannot edit safely is rejected here,
@@ -500,13 +511,17 @@ module CredAlignFlow
         raise ConfigError, "a quoted `secrets:` key is not supported by scaffold"
       end
 
-      # A single leading `---` document marker (as YAML.dump emits) is fine;
-      # a second document or an explicit end marker is not.
+      reject_multiple_documents!(lines)
+    end
+
+    # A single leading `---` document marker (as YAML.dump emits) is fine;
+    # a second document or an explicit end marker is not.
+    def reject_multiple_documents!(lines)
       documents = lines.each_index.select { |i| lines[i].match?(/^---/) }
-      if documents.length > 1 || (documents.any? && documents.first.positive?) ||
-         lines.any? { |line| line.match?(/^\.\.\./) }
-        raise ConfigError, "multi-document YAML is not supported by scaffold"
-      end
+      return unless documents.length > 1 || (documents.any? && documents.first.positive?) ||
+                    lines.any? { |line| line.match?(/^\.\.\./) }
+
+      raise ConfigError, "multi-document YAML is not supported by scaffold"
     end
 
     def reject_uneditable_secrets_line!(line)

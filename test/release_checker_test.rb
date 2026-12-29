@@ -63,38 +63,8 @@ class ReleaseCheckerTest < Minitest::Test
   def with_api_response(releases, request_count: 1)
     server = TCPServer.new("127.0.0.1", 0)
     requests = Queue.new
-    proxy_variables = %w[HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy]
-    previous_proxy = proxy_variables.to_h { |name| [name, ENV.fetch(name, nil)] }
-    proxy_variables.each { |name| ENV.delete(name) }
-    body = JSON.generate(releases)
-    thread = Thread.new do
-      socket = nil
-      request_count.times do
-        socket = server.accept
-        request_line = socket.gets("\r\n")
-        headers = {}
-        while (line = socket.gets("\r\n")) && line != "\r\n"
-          name, value = line.split(":", 2)
-          headers[name.downcase] = value.to_s.strip
-        end
-        requests << { line: request_line.to_s.strip, headers: headers }
-        response = [
-          "HTTP/1.1 200 OK",
-          "Content-Type: application/json",
-          "Content-Length: #{body.bytesize}",
-          "Connection: close",
-          "",
-          body
-        ].join("\r\n")
-        socket.write(response)
-        socket.close
-        socket = nil
-      end
-    rescue IOError, SystemCallError
-      nil
-    ensure
-      socket.close if socket && !socket.closed?
-    end
+    previous_proxy = suppress_proxy_env
+    thread = api_response_thread(server, JSON.generate(releases), request_count, requests)
 
     yield "http://127.0.0.1:#{server.addr[1]}/releases?per_page=100", requests
   ensure
@@ -103,5 +73,50 @@ class ReleaseCheckerTest < Minitest::Test
     thread.kill if thread.alive?
     thread.join
     previous_proxy.each { |name, value| value.nil? ? ENV.delete(name) : ENV[name] = value }
+  end
+
+  def suppress_proxy_env
+    proxy_variables = %w[HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy]
+    previous = proxy_variables.to_h { |name| [name, ENV.fetch(name, nil)] }
+    proxy_variables.each { |name| ENV.delete(name) }
+    previous
+  end
+
+  def api_response_thread(server, body, request_count, requests)
+    Thread.new do
+      socket = nil
+      request_count.times do
+        socket = server.accept
+        requests << read_api_request(socket)
+        socket.write(api_response(body))
+        socket.close
+        socket = nil
+      end
+    rescue IOError, SystemCallError
+      nil
+    ensure
+      socket.close if socket && !socket.closed?
+    end
+  end
+
+  def read_api_request(socket)
+    request_line = socket.gets("\r\n")
+    headers = {}
+    while (line = socket.gets("\r\n")) && line != "\r\n"
+      name, value = line.split(":", 2)
+      headers[name.downcase] = value.to_s.strip
+    end
+    { line: request_line.to_s.strip, headers: headers }
+  end
+
+  def api_response(body)
+    [
+      "HTTP/1.1 200 OK",
+      "Content-Type: application/json",
+      "Content-Length: #{body.bytesize}",
+      "Connection: close",
+      "",
+      body
+    ].join("\r\n")
   end
 end

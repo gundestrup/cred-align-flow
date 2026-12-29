@@ -55,6 +55,33 @@ class RulesTest < Minitest::Test
     end
   end
 
+  def test_rejects_invalid_source_and_token_names
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "config.rules.json")
+
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Rules.new(
+          path,
+          data: { "version" => 1, "rules" => { "bad id" => {} } }
+        )
+      end
+
+      assert_includes error.message, "invalid source name"
+
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Rules.new(
+          path,
+          data: {
+            "version" => 1,
+            "rules" => { "github-main" => { "example/repo" => { "BAD-NAME!" => "include" } } }
+          }
+        )
+      end
+
+      assert_includes error.message, "valid secret names"
+    end
+  end
+
   def test_validate_references_flags_unknown_sources_and_tokens
     Dir.mktmpdir do |dir|
       path = File.join(dir, "config.rules.json")

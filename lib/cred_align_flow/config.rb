@@ -38,6 +38,11 @@ module CredAlignFlow
     DATETIME_PATTERN = /\A\d{4}-\d{2}-\d{2}T/
     TIMESTAMP_PATTERN = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\z/i
     ENVIRONMENT_NAME_PATTERN = /\A[A-Za-z_][A-Za-z0-9_]*\z/
+    MANUAL_RULE_ASSIGNMENTS = {
+      "include" => ["assigned_manual", "explicit repository include"],
+      "exclude" => ["excluded_manual", "explicit repository exclusion"],
+      "delete" => ["deleted_manual", "marked for deletion — run prune to remove the remote secret"]
+    }.freeze
 
     attr_reader :path, :sources, :secrets, :rules, :raw_secrets, :stale_rules
 
@@ -180,23 +185,26 @@ module CredAlignFlow
     end
 
     def secret_assignment(secret, source_id, repository)
-      repo_name = if repository.is_a?(Hash)
-                    repository.fetch("nameWithOwner", repository.fetch("name_with_owner", ""))
-                  else
-                    repository.to_s
-                  end
+      repo_name = repository_name_of(repository)
       if Array(secret["exclude_sources"]).map(&:to_s).include?(source_id)
         return ["excluded_manual", "source is explicitly excluded"]
       end
 
       repository_rule = secret_repository_rule(secret, source_id, repo_name)
-      return ["assigned_manual", "explicit repository include"] if repository_rule == "include"
-      return ["excluded_manual", "explicit repository exclusion"] if repository_rule == "exclude"
-      return ["deleted_manual", "marked for deletion — run prune to remove the remote secret"] if repository_rule == "delete"
+      return MANUAL_RULE_ASSIGNMENTS[repository_rule] if MANUAL_RULE_ASSIGNMENTS.key?(repository_rule)
 
       if repository_rule != "default" && Selector.matches_any?(secret_exclusions(secret, source_id), repository)
         return ["excluded_manual", "matches an explicit repository exclusion"]
       end
+
+      default_assignment(secret, source_id, repository)
+    end
+
+    def repository_name_of(repository)
+      repository.is_a?(Hash) ? repository.fetch("nameWithOwner", repository.fetch("name_with_owner", "")) : repository.to_s
+    end
+
+    def default_assignment(secret, source_id, repository)
       unless secret_source_selected_by_default?(secret, source_id)
         return ["excluded_default", "source is outside the token's default source scope"]
       end
@@ -221,9 +229,8 @@ module CredAlignFlow
     def repository_rule_provenance(secret, source_id, repository_name)
       name = secret.fetch("name")
       return "rules" if @rules.rule(source_id, repository_name, name)
-      return "yaml" if secret.fetch("repository_rules", {}).fetch(source_id, {})[repository_name]
 
-      nil
+      "yaml" if secret.fetch("repository_rules", {}).fetch(source_id, {})[repository_name]
     end
 
     def contexts_for(secret, source_id)
@@ -245,23 +252,17 @@ module CredAlignFlow
     end
 
     def contexts_for_source(source_id)
-      secrets.each_with_object([]) do |secret, contexts|
-        next unless secret_applies_to_source?(secret, source_id)
-
-        contexts.concat(contexts_for(secret, source_id))
-      end.uniq
+      secrets.select { |secret| secret_applies_to_source?(secret, source_id) }
+             .flat_map { |secret| contexts_for(secret, source_id) }
+             .uniq
     end
 
-    def secret_visibility(secret)
-      normalize_visibility(secret.fetch("visibility", "public"))
-    end
+    def secret_visibility(secret) = normalize_visibility(secret.fetch("visibility", "public"))
 
     # The rules-file token_defaults entry overriding this secret's YAML
     # default-scope fields, or nil. Identity/lifecycle keys are never
     # overridable — only Rules::TOKEN_DEFAULT_KEYS merge in.
-    def token_default_overlay(secret)
-      @rules.default_overlay(secret["name"]) if secret.is_a?(Hash)
-    end
+    def token_default_overlay(secret) = secret.is_a?(Hash) ? @rules.default_overlay(secret["name"]) : nil
 
     def secret_exclusions(secret, source_id)
       exclusions = secret["exclude_repositories"] || secret["exclude_repos"] || []

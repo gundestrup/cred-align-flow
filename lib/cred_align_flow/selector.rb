@@ -20,11 +20,16 @@ module CredAlignFlow
       # A discovered repository the account cannot administer can never
       # receive secrets; explicit includes fail closed in the inventory.
       return false if !repo["explicit"] && repo["viewerCanAdminister"] == false
+      return matches_any?(Array(config["include"]), repo) if repo["explicit"]
 
-      include = Array(config["include"])
-      return matches_any?(include, repo) if repo["explicit"]
+      discovered_repo_selected?(repo, config)
+    end
+
+    def discovered_repo_selected?(repo, config)
       return false if repo["isArchived"] && !config["include_archived"]
       return false if repo["isFork"] && !config["include_forks"]
+
+      include = Array(config["include"])
       return matches_any?(include, repo) unless include.empty?
 
       visibility_matches?(repo, config["visibility"])

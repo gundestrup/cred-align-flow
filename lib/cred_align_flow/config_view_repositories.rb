@@ -21,33 +21,37 @@ module CredAlignFlow
     end
 
     def repository_rule_entry(secret, source_id, name, repository, node, missing_contexts)
+      assignment, reason = @config.secret_assignment(secret, source_id, repository)
+      contexts = enumerable_contexts(secret, source_id)
+      row = rule_row(secret, source_id, name, repository)
+      blocker = rule_blocker(secret, source_id, repository, node, assignment, reason, contexts)
+      return row.merge("not_assigned" => blocker) if blocker
+
+      row.merge("assigned" => assigned_secret(secret, assignment, source_id, name, repository, contexts, missing_contexts))
+    end
+
+    def rule_row(secret, source_id, name, repository)
       provenance = @config.repository_rule_provenance(secret, source_id, name)
       explicit_rule = @config.secret_repository_rule(secret, source_id, name)
       legacy_exclusion = legacy_exclusion?(explicit_rule, secret, source_id, repository)
-      assignment, reason = @config.secret_assignment(secret, source_id, repository)
-      contexts = enumerable_contexts(secret, source_id)
-      source_locked = Array(secret["exclude_sources"]).map(&:to_s).include?(source_id)
-      crosses_scope = manual_include_crosses_scope?(explicit_rule, secret, source_id, repository)
-      row = {
+      {
         "secret_name" => secret.fetch("name"),
         "rule_mode" => explicit_rule || (legacy_exclusion ? "exclude" : "default"),
         "rule_source" => provenance || (legacy_exclusion ? "exclusion" : nil),
         "legacy_exclusion" => legacy_exclusion,
-        "source_locked" => source_locked,
-        "crosses_scope" => crosses_scope
+        "source_locked" => Array(secret["exclude_sources"]).map(&:to_s).include?(source_id),
+        "crosses_scope" => manual_include_crosses_scope?(explicit_rule, secret, source_id, repository)
       }
+    end
+
+    def rule_blocker(secret, source_id, repository, node, assignment, reason, contexts)
       unless node && repository["selected"] == true
-        detail = "source filters exclude this repository"
-        return row.merge("not_assigned" => not_assigned(secret, "excluded_source", detail))
+        return not_assigned(secret, "excluded_source", "source filters exclude this repository")
       end
-      return row.merge("not_assigned" => not_assigned(secret, assignment, reason)) unless assignment.start_with?("assigned_")
+      return not_assigned(secret, assignment, reason) unless assignment.start_with?("assigned_")
+      return nil unless contexts.empty?
 
-      if contexts.empty?
-        return row.merge("not_assigned" => not_assigned(secret, "excluded_default",
-                                                        no_repo_context_detail(secret, source_id)))
-      end
-
-      row.merge("assigned" => assigned_secret(secret, assignment, source_id, name, repository, contexts, missing_contexts))
+      not_assigned(secret, "excluded_default", no_repo_context_detail(secret, source_id))
     end
 
     def not_assigned(secret, assignment, reason, detail = nil)

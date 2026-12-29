@@ -629,6 +629,38 @@ class ConfigTest < Minitest::Test
     )
   end
 
+  def test_rejects_invalid_source_ids_and_unsupported_types
+    assert_invalid_config(additional_sources: { "bad id" => { "type" => "github" } })
+    assert_invalid_config(source_options: { "type" => "svn" })
+  end
+
+  def test_rejects_forgejo_organization_source_without_owner
+    assert_invalid_config(
+      additional_sources: {
+        "forgejo-org" => {
+          "type" => "forgejo", "owner_type" => "organization", "url" => "https://forgejo.example"
+        }
+      }
+    )
+  end
+
+  def test_rejects_invalid_secret_versioning_fields
+    assert_invalid_config(secrets: [{ "name" => "SONAR_TOKEN", "value_digest" => "not-a-digest" }])
+    assert_invalid_config(
+      secrets: [{
+        "name" => "SONAR_TOKEN",
+        "version_at" => "2026-10-07T12:30:00Z", "updated_at" => "2026-10-07T12:30:00Z"
+      }]
+    )
+  end
+
+  def test_rejects_mixed_source_list_and_unknown_exclusion_sources
+    assert_invalid_config(secrets: [{ "name" => "SONAR_TOKEN", "sources" => %w[all github-main] }])
+    assert_invalid_config(
+      secrets: [{ "name" => "SONAR_TOKEN", "exclude_repositories" => { "unknown-src" => ["repo"] } }]
+    )
+  end
+
   private
 
   def assert_invalid_config(version: 1, source_options: {}, secrets: [], additional_sources: {})
