@@ -174,6 +174,44 @@ class ForgejoProviderTest < Minitest::Test
     assert_equal "Forgejo API https://forgejo.example/api/v1", adapter.cli_version
   end
 
+  def test_rejects_non_http_and_remote_plain_http_api_urls
+    {
+      "ftp://forgejo.example" => "must be an http(s) URL",
+      "http://forgejo.example" => "must use https for non-local hosts"
+    }.each do |api_url, fragment|
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Providers::Forgejo.new(
+          { "type" => "forgejo", "owner" => "example", "api_url" => api_url,
+            "auth_env" => "FORGEJO_TOKEN" },
+          {}
+        )
+      end
+
+      assert_includes error.message, fragment
+    end
+  end
+
+  def test_rejects_invalid_admin_permission_metadata
+    response = {
+      "id" => 42,
+      "name" => "repo",
+      "full_name" => "example/repo",
+      "private" => false,
+      "internal" => false,
+      "archived" => false,
+      "fork" => false,
+      "permissions" => { "admin" => "yes" }
+    }
+
+    with_http_server([{ body: response }]) do |adapter, _requests|
+      error = assert_raises(CredAlignFlow::ProviderError) do
+        adapter.repository("example/repo")
+      end
+
+      assert_includes error.message, "invalid admin permission"
+    end
+  end
+
   def test_readiness_does_not_echo_provider_response_fields
     with_http_server([{ body: { "version" => TEST_AUTH_TOKEN } }]) do |adapter, _requests|
       message = adapter.readiness

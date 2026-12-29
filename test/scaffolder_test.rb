@@ -374,6 +374,81 @@ class ScaffolderTest < Minitest::Test
     end
   end
 
+  def test_ignore_appends_to_an_existing_block_list
+    with_config(yaml: <<~YAML) do |_dir, path|
+      version: 1
+      ignored_env_names:
+        - ALREADY_IGNORED
+      sources:
+        github-main:
+          type: github
+          owner: example
+      secrets: []
+    YAML
+      added = CredAlignFlow::Scaffolder.new(path).ignore!(%w[EXTRA_TOKEN])
+
+      assert_equal %w[EXTRA_TOKEN], added
+      assert_equal %w[ALREADY_IGNORED EXTRA_TOKEN], CredAlignFlow::Config.new(path).ignored_env_names
+    end
+  end
+
+  def test_ignore_rewrites_an_empty_marker_and_rejects_flow_style_lists
+    with_config(yaml: <<~YAML) do |_dir, path|
+      version: 1
+      ignored_env_names: []
+      sources:
+        github-main:
+          type: github
+          owner: example
+      secrets: []
+    YAML
+      CredAlignFlow::Scaffolder.new(path).ignore!(%w[EXTRA_TOKEN])
+
+      assert_equal %w[EXTRA_TOKEN], CredAlignFlow::Config.new(path).ignored_env_names
+    end
+
+    with_config(yaml: <<~YAML) do |_dir, path|
+      version: 1
+      ignored_env_names: [ALREADY_IGNORED]
+      sources:
+        github-main:
+          type: github
+          owner: example
+      secrets: []
+    YAML
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Scaffolder.new(path).ignore!(%w[EXTRA_TOKEN])
+      end
+
+      assert_includes error.message, "flow-style"
+    end
+  end
+
+  def test_apply_rejects_multi_document_yaml_and_inexact_repository_targets
+    with_config do |_dir, path|
+      File.write(path, "#{File.read(path)}\n---\nsecond: document\n")
+      config = CredAlignFlow::Config.new(path)
+
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Scaffolder.new(path).apply!(["NEW_TOKEN"], config, { "NEW_TOKEN" => "x" },
+                                                   targets: target_scope)
+      end
+
+      assert_includes error.message, "multi-document YAML"
+    end
+
+    with_config do |_dir, path|
+      config = CredAlignFlow::Config.new(path)
+
+      error = assert_raises(CredAlignFlow::ConfigError) do
+        CredAlignFlow::Scaffolder.new(path).apply!(["NEW_TOKEN"], config, { "NEW_TOKEN" => "x" },
+                                                   targets: [%w[github-main actions notanowner]])
+      end
+
+      assert_includes error.message, "exact owner/name pairs"
+    end
+  end
+
   private
 
   def target_scope

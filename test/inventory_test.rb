@@ -383,6 +383,85 @@ class InventoryTest < Minitest::Test
 
   private
 
+  def test_refresh_preserves_previously_selected_repositories_as_stale
+    Dir.mktmpdir do |dir|
+      config_path = File.join(dir, "config.yml")
+      state_path = File.join(dir, "inventory.json")
+      File.write(config_path, <<~YAML)
+        version: 1
+        state_file: #{state_path}
+        sources:
+          github-main:
+            type: github
+            owner: example
+            repositories:
+              visibility: public
+        secrets:
+          - name: SONAR_TOKEN
+            value_env: SONAR_TOKEN_VALUE
+            targets:
+              github: [actions]
+      YAML
+
+      config = CredAlignFlow::Config.new(config_path)
+      state = CredAlignFlow::State.new(state_path)
+      prior = repo("gone-repo", "PUBLIC", false, false, false, true).merge("selected" => true)
+      state.apply_refresh(
+        "github-main",
+        repositories: { "example/gone-repo" => prior },
+        contexts: nil,
+        selection: CredAlignFlow::InventoryCheck.selection_fingerprint(config, "github-main"),
+        discovered_at: Time.now.utc.iso8601
+      )
+
+      CredAlignFlow::Inventory.new(
+        config, state, {}, providers: { "github-main" => FakeProvider.new([], []) }
+      ).refresh!
+
+      preserved = state.repository("github-main", "example/gone-repo")
+
+      refute_nil preserved
+      refute preserved["selected"]
+      assert_equal true, preserved["stale"]
+    end
+  end
+
+  def test_inventory_status_flags_a_source_identity_change
+    Dir.mktmpdir do |dir|
+      config_path = File.join(dir, "config.yml")
+      File.write(
+        config_path,
+        YAML.dump(
+          "version" => 1,
+          "state_file" => File.join(dir, "inventory.json"),
+          "sources" => { "github-main" => { "type" => "github", "owner" => "example" } },
+          "secrets" => [{ "name" => "SONAR_TOKEN", "targets" => { "github" => ["actions"] } }]
+        )
+      )
+      config = CredAlignFlow::Config.new(config_path)
+      repository = TestSupport.repository_metadata.merge(
+        "name_with_owner" => "example/repo",
+        "selected" => true,
+        "remote_secrets" => { "actions" => {} }
+      )
+      selection = CredAlignFlow::InventoryCheck.selection_fingerprint(config, "github-main")
+                                               .merge("identity" => "other-account")
+      state = CredAlignFlow::State.new(File.join(dir, "changed.json"))
+      state.apply_refresh(
+        "github-main",
+        repositories: { "example/repo" => repository },
+        contexts: nil,
+        selection: selection,
+        discovered_at: Time.now.utc.iso8601
+      )
+
+      status = CredAlignFlow::InventoryCheck.source_status(config, state, "github-main")
+
+      assert_equal "stale", status.fetch("state")
+      assert_includes status.fetch("reasons").join(" "), "endpoint or account changed"
+    end
+  end
+
   def repo(name, visibility, private_repo, archived, fork, admin)
     TestSupport.repository_metadata(
       "name" => name,
