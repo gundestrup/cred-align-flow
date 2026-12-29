@@ -26,13 +26,7 @@ module CredAlignFlow
       raise ConfigError, "version must be the integer 1" unless version.is_a?(Integer) && version == 1
 
       validate_update_check_settings!
-
-      %w[state_file rules_file env_file].each do |key|
-        next unless @data.key?(key)
-
-        value = @data[key]
-        raise ConfigError, "#{key} must be a nonempty path string" unless value.is_a?(String) && !value.empty?
-      end
+      validate_path_settings!
       raise ConfigError, "sources must be a nonempty mapping" unless @sources.is_a?(Hash) && !@sources.empty?
       raise ConfigError, "secrets must be an array" unless @secrets.is_a?(Array)
 
@@ -50,6 +44,15 @@ module CredAlignFlow
       return if minimum_age.is_a?(Integer) && minimum_age >= 0
 
       raise ConfigError, "update_notice_min_age_days must be a nonnegative integer"
+    end
+
+    def validate_path_settings!
+      %w[state_file rules_file env_file].each do |key|
+        next unless @data.key?(key)
+
+        value = @data[key]
+        raise ConfigError, "#{key} must be a nonempty path string" unless value.is_a?(String) && !value.empty?
+      end
     end
 
     def validate_ignored_env_names!
@@ -80,6 +83,11 @@ module CredAlignFlow
         "rules_file" => rules_file,
         "state_file" => File.expand_path(state_path)
       }
+      validate_role_collisions!(roles)
+      validate_role_symlinks!(roles)
+    end
+
+    def validate_role_collisions!(roles)
       identities = roles.transform_values { |path| canonical_path(path) }
       roles.to_a.combination(2) do |(a, path_a), (b, path_b)|
         raise ConfigError, "#{a} and #{b} must refer to different files (#{path_a})" if identities[a] == identities[b]
@@ -88,7 +96,9 @@ module CredAlignFlow
 
         raise ConfigError, "#{a} and #{b} refer to the same file (#{path_a})" if File.identical?(path_a, path_b)
       end
+    end
 
+    def validate_role_symlinks!(roles)
       roles.each do |role, path|
         next if role == "env_file"
         next unless File.symlink?(path)
@@ -143,16 +153,19 @@ module CredAlignFlow
     end
 
     def validate_source_fields!(id, source)
-      %w[host api_url url auth_env].each do |key|
-        next unless source.key?(key)
-        raise ConfigError, "source #{id} #{key} must be a string" unless source[key].is_a?(String)
-      end
-
+      validate_source_string_fields!(id, source)
       validate_environment_name!(source["auth_env"], "source #{id} auth_env") if source.key?("auth_env")
       raise ConfigError, "source #{id} must use only one of url or api_url" if source.key?("url") && source.key?("api_url")
       return unless source.key?("owner") && source["owner"].to_s.match?(/[|\s]/)
 
       raise ConfigError, "source #{id} owner must not contain whitespace or |"
+    end
+
+    def validate_source_string_fields!(id, source)
+      %w[host api_url url auth_env].each do |key|
+        next unless source.key?(key)
+        raise ConfigError, "source #{id} #{key} must be a string" unless source[key].is_a?(String)
+      end
     end
 
     def validate_github_source!(id, source)
@@ -241,14 +254,7 @@ module CredAlignFlow
     end
 
     def validate_secret_versioning!(secret, context)
-      if secret.key?("value_digest") && !Fingerprint.valid_format?(secret["value_digest"])
-        raise ConfigError, "#{context} value_digest must be \"hmac-sha256:<64 hex>\" (or legacy \"sha256:<64 hex>\")"
-      end
-      raise ConfigError, "#{context} version must be a string" if secret.key?("version") && !secret["version"].is_a?(String)
-      if secret.key?("version_at") && secret.key?("updated_at")
-        raise ConfigError, "#{context} must use only one of version_at or updated_at"
-      end
-
+      validate_version_fields!(secret, context)
       version_time = secret_version_time(secret)
       return unless version_time && version_time > Time.now.utc + 300
 
@@ -257,23 +263,34 @@ module CredAlignFlow
             "predate remote-change detection"
     end
 
-    def validate_secret_sources!(secret, context)
-      if secret.key?("sources")
-        sources = string_list!(secret["sources"], "#{context} sources")
-        raise ConfigError, "#{context} sources must not be empty; omit it to use all sources" if sources.empty?
-        if sources.include?("all") && sources.length != 1
-          raise ConfigError, "#{context} sources cannot combine all with named sources"
-        end
-
-        unknown = sources.reject { |source_id| source_id == "all" || @sources.key?(source_id) }
-        raise ConfigError, "#{context} references unknown sources: #{unknown.join(', ')}" unless unknown.empty?
+    def validate_version_fields!(secret, context)
+      if secret.key?("value_digest") && !Fingerprint.valid_format?(secret["value_digest"])
+        raise ConfigError, "#{context} value_digest must be \"hmac-sha256:<64 hex>\" (or legacy \"sha256:<64 hex>\")"
       end
+      raise ConfigError, "#{context} version must be a string" if secret.key?("version") && !secret["version"].is_a?(String)
+      return unless secret.key?("version_at") && secret.key?("updated_at")
 
+      raise ConfigError, "#{context} must use only one of version_at or updated_at"
+    end
+
+    def validate_secret_sources!(secret, context)
+      validate_secret_source_list!(secret, context) if secret.key?("sources")
       return unless secret.key?("exclude_sources")
 
       excluded = string_list!(secret["exclude_sources"], "#{context} exclude_sources")
       unknown = excluded - @sources.keys
       raise ConfigError, "#{context} excludes unknown sources: #{unknown.join(', ')}" unless unknown.empty?
+    end
+
+    def validate_secret_source_list!(secret, context)
+      sources = string_list!(secret["sources"], "#{context} sources")
+      raise ConfigError, "#{context} sources must not be empty; omit it to use all sources" if sources.empty?
+      if sources.include?("all") && sources.length != 1
+        raise ConfigError, "#{context} sources cannot combine all with named sources"
+      end
+
+      unknown = sources.reject { |source_id| source_id == "all" || @sources.key?(source_id) }
+      raise ConfigError, "#{context} references unknown sources: #{unknown.join(', ')}" unless unknown.empty?
     end
 
     def validate_secret_exclusions!(secret, context)
